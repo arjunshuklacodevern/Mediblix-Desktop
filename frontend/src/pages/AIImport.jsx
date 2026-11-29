@@ -3,7 +3,6 @@ import { useSearchParams, useNavigate } from "react-router-dom";
 import { ArrowLeft, Upload, FileText, Sparkles, Plus, Trash2, Check, AlertCircle, Minimize2, Maximize2, Undo2, Redo2, X, Mic, Volume2, Play, Pause, StopCircle } from "lucide-react";
 import aiService from "../services/aiService";
 import AIProviderBadge from "../components/AIProviderBadge";
-import LocalAISetup from "../components/LocalAISetup";
 import productService from "../services/productService";
 import importHistoryService from "../services/importHistoryService";
 import purchaseOrderService from "../services/purchaseOrderService";
@@ -625,8 +624,6 @@ const AIImport = () => {
             <span className="text-sm font-medium">{error}</span>
           </div>
         )}
-
-        {items.length === 0 && !analyzing && !backgroundAnalyzing && <LocalAISetup />}
 
         {items.length === 0 && !analyzing && !backgroundAnalyzing ? (
           <div className="grid grid-cols-1 gap-4">

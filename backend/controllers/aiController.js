@@ -8,7 +8,6 @@
 
 import aiProvider from "../services/aiProvider.js";
 import localAIService from "../services/localAIService.js";
-import modelManager from "../services/modelManager.js";
 import documentProcessor from "../services/documentProcessor.js";
 import { validateInvoiceItems, validateBillPayload } from "../services/extractionValidator.js";
 import { isAIError, toAIError } from "../services/aiErrors.js";
@@ -117,41 +116,25 @@ const getAIStatus = async (req, res) => {
     const probe = String(req.query.probe || "") === "1";
     const status = await aiProvider.getStatus({ force: probe, probe });
 
-    const setup = modelManager.getSetupSummary();
-
     res.setHeader("Cache-Control", "no-store");
     res.json({
       internet: status.internet,
       gemini: status.gemini,
       local: {
-        ...status.local,
-        models: (status.local.models || []).slice(0, 50),
+        available: false,
+        disabled: true,
       },
-      preferred: status.preferred,
-      capabilities: status.capabilities,
+      preferred: status.gemini.available ? "gemini" : null,
+      capabilities: {
+        chat: status.capabilities.chat,
+        document: status.capabilities.document,
+        audio: status.capabilities.audio,
+      },
       setup: {
-        runtime: setup.runtime,
-        runtimeBuild: setup.runtimeBuild,
-        modelDir: setup.modelDir,
-        pendingKinds: setup.pendingKinds,
-        downloadBytes: setup.downloadBytes,
-        setupRequired: setup.setupRequired,
-        tier: setup.tier,
-        hardware: setup.hardware,
-        scan: setup.scan,
-        models: Object.fromEntries(
-          Object.entries(setup.models).map(([kind, model]) => [
-            kind,
-            {
-              id: model.id,
-              displayName: model.displayName,
-              installed: model.installed,
-              bytes: model.bytes,
-              totalBytes: model.totalBytes,
-              missing: model.missing,
-            },
-          ])
-        ),
+        setupRequired: false,
+        pendingKinds: [],
+        downloadBytes: 0,
+        models: {},
       },
       features: {
         chat: status.capabilities.chat,
@@ -166,50 +149,4 @@ const getAIStatus = async (req, res) => {
   }
 };
 
-/**
- * POST /api/ai/install-model  { kind: "text" | "vision" }
- * Downloads the bundled-runtime GGUF files into application data, streaming
- * NDJSON progress. Resumable and SHA-256 verified by the model manager.
- */
-const installModel = async (req, res) => {
-  let allowed = [];
-  try {
-    allowed = Object.keys(modelManager.listModels());
-  } catch {
-    allowed = [];
-  }
-  const requested = String(req.body?.kind || req.body?.model || "text").trim();
-  const kind = allowed.includes(requested) ? requested : null;
-
-  if (!allowed.includes(requested)) {
-    return res.status(400).json({
-      message: `Model "${requested}" is not supported by this application.`,
-      allowed,
-    });
-  }
-
-  res.status(200);
-  res.setHeader("Content-Type", "application/x-ndjson");
-  res.setHeader("Cache-Control", "no-store");
-  res.setHeader("X-Accel-Buffering", "no");
-
-  try {
-    await localAIService.installModel(kind, (progress) => {
-      res.write(JSON.stringify({ type: "progress", ...progress }) + "\n");
-    });
-    res.write(JSON.stringify({ type: "done", kind, installed: true }) + "\n");
-    res.end();
-  } catch (error) {
-    const aiError = isAIError(error) ? error : toAIError(error);
-    res.write(
-      JSON.stringify({
-        type: "error",
-        code: aiError.code,
-        message: aiError.message,
-      }) + "\n"
-    );
-    res.end();
-  }
-};
-
-export { parseInvoice, parseBill, getAIStatus, installModel };
+export { parseInvoice, parseBill, getAIStatus };

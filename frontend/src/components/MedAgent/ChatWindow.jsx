@@ -5,14 +5,12 @@ import medAgentService from '../../services/medAgentService';
 import MedicineCard, { AlternativeCard } from './MedicineCard';
 
 // Which engine answered the last message — shown under the title so staff know
-// whether the assistant is online (Gemini), offline (local model) or reading
-// local inventory data directly.
+// whether the assistant is online (Cloud AI Gemini) or reading local inventory data directly.
 const describeProvider = (response) => {
   const provider = response?.provider;
-  if (provider === 'local') return response?.model ? `Offline AI · ${response.model}` : 'Offline AI';
-  if (provider === 'gemini') return 'Gemini';
-  if (provider === 'sqlite') return 'Inventory data';
-  if (provider === 'safety-gate') return 'Safety check';
+  if (provider === 'cloud-gemini' || provider === 'gemini') return 'Cloud AI (Gemini)';
+  if (provider === 'local-db' || provider === 'sqlite' || response?.offline) return 'Local Database (Offline)';
+  if (provider === 'safety-gate') return 'Safety Check';
   return null;
 };
 

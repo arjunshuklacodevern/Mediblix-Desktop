@@ -1,6 +1,7 @@
 import repositories from "../../database/repositories/index.js";
 import { getTenantContext } from "../utils/tenantHelper.js";
 import aiProvider from "../services/aiProvider.js";
+import cloudAIService from "../services/cloudAIService.js";
 import { isAIError, toAIError } from "../services/aiErrors.js";
 import {
   validateAppGuidance,
@@ -338,293 +339,420 @@ function sendChatError(res, error) {
   });
 }
 
-// ─────────────────────────────────────────────────
-// POST /api/medagent/chat — Main chat endpoint
-// ─────────────────────────────────────────────────
-const handleChat = async (req, res) => {
-  const { message, conversationHistory } = req.body;
+// ─────────────────────────────────────────────────────────────────────────────
+// Local Context Builder (Desktop SQLite Snapshot — Strictly ZERO PII)
+// ─────────────────────────────────────────────────────────────────────────────
+function buildLocalContext(message, orgId) {
+  const db = getDatabase();
+  const orgInternalId = repositories.organizationRepository.findById(orgId)?.id;
+  const cleanMsg = String(message || "").toLowerCase().trim();
 
-  if (!message || !message.trim()) {
+  const queriedItems = [];
+  const seenIds = new Set();
+
+  function addItem(p) {
+    if (!p || seenIds.has(p._id)) return;
+    seenIds.add(p._id);
+    queriedItems.push({
+      _id: p._id,
+      name: p.name,
+      sku: p.sku,
+      category: p.category,
+      quantity: p.quantity,
+      status: p.status,
+      price: p.price,
+      mrp: p.mrp,
+      expiryDate: p.expiryDate,
+      batchNumber: p.batchNumber || p.sku,
+      rackLocation: p.rackLocation || "Main Shelf",
+    });
+  }
+
+  // 1. Keyword & Token search for specific products / categories
+  const filler = new Set([
+    "the", "and", "for", "with", "have", "you", "need", "want", "what", "where",
+    "give", "from", "some", "any", "tablet", "tablets", "medicine", "medicines",
+    "please", "there", "about", "which", "available", "stock", "check"
+  ]);
+  const tokens = cleanMsg
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !filler.has(w));
+
+  for (const token of tokens.slice(0, 5)) {
+    const hits = productRepository.search(token, orgId);
+    for (const hit of hits) {
+      addItem(hit);
+      if (queriedItems.length >= 15) break;
+    }
+    if (queriedItems.length >= 15) break;
+  }
+
+  // 2. Extracted medicine name search if no token hits
+  if (queriedItems.length === 0) {
+    const extractedName = extractMedicineNameOffline(cleanMsg);
+    if (extractedName && extractedName.length >= 3) {
+      const hits = productRepository.search(extractedName, orgId);
+      for (const hit of hits) {
+        addItem(hit);
+        if (queriedItems.length >= 15) break;
+      }
+    }
+  }
+
+  // 3. Operational inventory category queries (only if no specific product was matched)
+  if (queriedItems.length === 0 && orgInternalId) {
+    const isExpiringQuery = /\b(expir(ing|y|ed)?|shelf life)\b/i.test(cleanMsg);
+    const isOutOfStockQuery = /\b(out of stock|zero stock|unavailable|no stock|empty stock)\b/i.test(cleanMsg);
+    const isLowStockQuery = /\b(low stock|low inventory|running low|reorder|shortage)\b/i.test(cleanMsg);
+    const isAvailableQuery = /\b(available|in stock|all products|current inventory|what products|which products|list products|show products)\b/i.test(cleanMsg);
+
+    if (isExpiringQuery) {
+      const rows = db.prepare(`
+        SELECT * FROM products
+        WHERE organization_id = ? AND expiry_date IS NOT NULL
+        ORDER BY expiry_date ASC LIMIT 15
+      `).all(orgInternalId);
+      for (const row of rows) {
+        addItem(productRepository.findById(row.id));
+      }
+    } else if (isOutOfStockQuery) {
+      const rows = db.prepare(`
+        SELECT * FROM products
+        WHERE organization_id = ? AND (quantity = 0 OR status = 'Out of Stock')
+        ORDER BY name ASC LIMIT 15
+      `).all(orgInternalId);
+      for (const row of rows) {
+        addItem(productRepository.findById(row.id));
+      }
+    } else if (isLowStockQuery) {
+      const rows = db.prepare(`
+        SELECT * FROM products
+        WHERE organization_id = ? AND (status = 'Low Stock' OR (quantity > 0 AND quantity <= min_stock))
+        ORDER BY quantity ASC LIMIT 15
+      `).all(orgInternalId);
+      for (const row of rows) {
+        addItem(productRepository.findById(row.id));
+      }
+    } else if (isAvailableQuery) {
+      const rows = db.prepare(`
+        SELECT * FROM products
+        WHERE organization_id = ? AND quantity > 0 AND status != 'Out of Stock'
+        ORDER BY name ASC LIMIT 15
+      `).all(orgInternalId);
+      for (const row of rows) {
+        addItem(productRepository.findById(row.id));
+      }
+    }
+  }
+
+  // Get in-stock category candidates (for alternatives)
+  const categoryCandidates = [];
+  const candidateCategories = [...new Set(queriedItems.map((i) => i.category).filter(Boolean))];
+
+  for (const cat of candidateCategories.slice(0, 3)) {
+    const alts = findAlternativesInSqlite(cat, null, orgId, 5);
+    for (const alt of alts) {
+      if (!seenIds.has(alt._id)) {
+        seenIds.add(alt._id);
+        categoryCandidates.push({
+          _id: alt._id,
+          name: alt.name,
+          sku: alt.sku,
+          category: alt.category,
+          quantity: alt.quantity,
+          status: alt.status,
+          price: alt.price,
+          mrp: alt.mrp,
+          expiryDate: alt.expiryDate,
+          batchNumber: alt.batchNumber || alt.sku,
+          rackLocation: alt.rackLocation || "Shelf",
+        });
+        if (categoryCandidates.length >= 15) break;
+      }
+    }
+  }
+
+  // Pharmacy overview metrics
+  let totalActiveProducts = 0;
+  let lowStockCount = 0;
+  try {
+    const countRow = db
+      .prepare("SELECT COUNT(*) as total FROM products WHERE organization_id = ?")
+      .get(orgInternalId);
+    totalActiveProducts = countRow?.total || 0;
+    const lowStockRow = db
+      .prepare(
+        "SELECT COUNT(*) as low FROM products WHERE organization_id = ? AND status = 'Low Stock'"
+      )
+      .get(orgInternalId);
+    lowStockCount = lowStockRow?.low || 0;
+  } catch (_) {}
+
+  return {
+    queriedItems,
+    categoryCandidates,
+    pharmacySummary: {
+      totalActiveProducts,
+      lowStockCount,
+      snapshotTimestamp: new Date().toISOString(),
+    },
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Deterministic Offline Handler (Strictly NO Local LLM — Zero Model Invocations)
+// ─────────────────────────────────────────────────────────────────────────────
+function handleOfflineDeterministicChat({ message, orgId, localContext }) {
+  const cleanMessage = String(message || "").trim();
+
+  // 1. If local inventory matched items exist, format factual SQLite inventory records
+  if (localContext && localContext.queriedItems && localContext.queriedItems.length > 0) {
+    const items = localContext.queriedItems;
+    const now = new Date();
+
+    const medicines = items.map((item) => {
+      let isExpired = false;
+      let isInvalidExpiry = false;
+
+      if (item.expiryDate) {
+        const parsedExpiry = new Date(item.expiryDate);
+        if (isNaN(parsedExpiry.getTime())) {
+          isInvalidExpiry = true;
+          isExpired = true; // Safety: Never treat an invalid expiry date as confirmed unexpired stock
+        } else if (parsedExpiry < now) {
+          isExpired = true;
+        }
+      }
+
+      let stockStatus = item.status;
+      if (isInvalidExpiry) {
+        stockStatus = "Invalid Expiry Date";
+      } else if (isExpired) {
+        stockStatus = "Expired";
+      } else if (item.quantity === 0 || item.status === "Out of Stock") {
+        stockStatus = "Out of Stock";
+      }
+
+      const isAvailable =
+        !isExpired &&
+        !isInvalidExpiry &&
+        item.quantity > 0 &&
+        item.status !== "Out of Stock";
+
+      let precaution = "Verify patient history and expiry prior to dispensing";
+      if (isInvalidExpiry) {
+        precaution =
+          "⚠️ DO NOT DISPENSE: Invalid expiry date in inventory records. Verify physical packaging before dispensing.";
+      } else if (isExpired) {
+        precaution = "⚠️ DO NOT DISPENSE: Product has expired.";
+      }
+
+      return {
+        genericName: item.name,
+        commonBrandNames: [item.name],
+        category: item.category || "General",
+        dosageGuideline: "Consult physician or product packaging for dosage",
+        precaution,
+        inventory: {
+          available: isAvailable,
+          matchedProduct: item.name,
+          productId: item._id,
+          currentStock: item.quantity,
+          stockStatus,
+          pricePerUnit: item.price,
+          rackLocation: item.rackLocation || "Main Shelf",
+          batchNumber: item.batchNumber || item.sku,
+          expiryDate: item.expiryDate,
+        },
+      };
+    });
+
+    const inStock = medicines.filter((m) => m.inventory.available);
+    const expired = medicines.filter(
+      (m) =>
+        m.inventory.stockStatus === "Expired" ||
+        m.inventory.stockStatus === "Invalid Expiry Date"
+    );
+    const outOfStock = medicines.filter(
+      (m) =>
+        !m.inventory.available && m.inventory.stockStatus === "Out of Stock"
+    );
+
+    const alternatives = (localContext.categoryCandidates || []).slice(0, 3).map((a) => {
+      let isAltExpired = false;
+      let isAltInvalid = false;
+      if (a.expiryDate) {
+        const parsed = new Date(a.expiryDate);
+        if (isNaN(parsed.getTime())) {
+          isAltInvalid = true;
+          isAltExpired = true;
+        } else if (parsed < now) {
+          isAltExpired = true;
+        }
+      }
+      let altStockStatus = a.status;
+      if (isAltInvalid) altStockStatus = "Invalid Expiry Date";
+      else if (isAltExpired) altStockStatus = "Expired";
+      else if (a.quantity === 0 || a.status === "Out of Stock") altStockStatus = "Out of Stock";
+
+      return {
+        productId: a._id,
+        name: a.name,
+        category: a.category,
+        currentStock: a.quantity,
+        stockStatus: altStockStatus,
+        price: a.price,
+        rackLocation: a.rackLocation || "Shelf",
+        batchNumber: a.batchNumber || a.sku,
+        expiryDate: a.expiryDate,
+      };
+    });
+
+    let condition = "Local Inventory Record";
+    let statusSummary;
+
+    if (/\b(expir(ing|y|ed)?|shelf life)\b/i.test(cleanMessage)) {
+      condition = "Inventory Expiry Status";
+      statusSummary = expired.length > 0
+        ? `Expiry Alert: Found ${expired.length} expired or expiring item(s) in local records:`
+        : `Expiry Report: Found ${inStock.length} item(s) with recorded expiry dates (none expired):`;
+    } else if (/\b(out of stock|zero stock|unavailable|no stock)\b/i.test(cleanMessage)) {
+      condition = "Out of Stock Inventory";
+      statusSummary = outOfStock.length > 0
+        ? `Out of Stock Report: ${outOfStock.length} item(s) are currently depleted in local inventory:`
+        : `Stock Status: All matching items are currently in stock.`;
+    } else if (/\b(low stock|low inventory|running low|reorder|shortage)\b/i.test(cleanMessage)) {
+      condition = "Low Stock Inventory";
+      statusSummary = `Low Stock Alert: Found ${items.length} item(s) at or below reorder threshold:`;
+    } else if (/\b(available|in stock|all products|current inventory)\b/i.test(cleanMessage)) {
+      condition = "Available Inventory";
+      statusSummary = `Available Inventory: Found ${inStock.length} item(s) in local stock valid to dispense:`;
+    } else if (inStock.length > 0) {
+      const excluded = [];
+      if (expired.length > 0) excluded.push(`${expired.length} expired batch excluded`);
+      if (outOfStock.length > 0) excluded.push(`${outOfStock.length} out of stock excluded`);
+      const suffix = excluded.length > 0 ? ` (${excluded.join(", ")})` : "";
+      statusSummary = `Found ${inStock.length} matching item(s) in local pharmacy stock${suffix}:`;
+    } else if (expired.length > 0 && outOfStock.length === 0) {
+      statusSummary = `All ${expired.length} matching item(s) in local inventory cannot be dispensed due to expiry:`;
+    } else if (outOfStock.length > 0 && expired.length === 0) {
+      statusSummary = `All ${outOfStock.length} matching item(s) are currently Out of Stock in local inventory:`;
+    } else {
+      statusSummary = `No matching items available in local inventory (${expired.length} expired, ${outOfStock.length} out of stock):`;
+    }
+
+    return {
+      type: "medicine_suggestion",
+      condition,
+      severity: "mild",
+      doctorConsultRequired: false,
+      message: `[Offline Mode] ${statusSummary}`,
+      medicines,
+      alternatives,
+      generalAdvice:
+        "Offline Notice: Displaying live records directly from your local pharmacy SQLite database. AI symptom analysis and conversational recommendations require an active internet connection to connect with Mediblix Cloud.",
+      provider: "local-db",
+      offline: true,
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  // 2. Check for App Guidance navigation matches
+  const guide = findOfflineGuide(cleanMessage);
+  if (guide) {
+    return {
+      type: "app_guidance",
+      message: `[Offline Mode] ${guide.message}`,
+      steps: guide.steps,
+      navigateTo: guide.navigateTo,
+      pageTitle: guide.pageTitle,
+      provider: "local-db",
+      offline: true,
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  // 3. For any other query (e.g. general chat or symptom queries without local inventory match):
+  // Honest explanation that internet connection is required for AI processing.
+  return {
+    type: "general",
+    message:
+      "MedAgent is currently offline (no internet connection). You can search your local database for medicine stock, batch numbers, expiry dates, or shelf locations by typing a medicine name (e.g. \"Dolo 650\"). Clinical symptom analysis, dosage recommendations, and conversational AI require an active internet connection to connect with Mediblix Cloud.",
+    provider: "local-db",
+    offline: true,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /api/medagent/chat — Main chat endpoint
+// ─────────────────────────────────────────────────────────────────────────────
+const handleChat = async (req, res) => {
+  const { message, conversationHistory = [] } = req.body;
+
+  if (!message || typeof message !== "string" || !message.trim()) {
     return res.status(400).json({ message: "Message is required" });
   }
 
   try {
     const orgId = await getTenantContext(req);
-    const db = getDatabase();
-    const status = await aiProvider.getStatus();
-    const online = status.capabilities.chat === "gemini";
 
-    // ── Step 1: Intent ────────────────────────────────────────────
-    let intent = null;
-    if (online) {
-      try {
-        const classified = await aiProvider.generateText({
-          prompt: INTENT_CLASSIFIER_PROMPT.replace("{MESSAGE}", message),
-        });
-        intent = validateIntent(classified.text);
-      } catch {
-        // Fall through to the deterministic classifier.
-      }
-    }
-    if (!intent) intent = classifyIntentOffline(message);
-
-    // Offline: a bare medicine name ("need Dolo 650") is an alternatives lookup.
-    if (!online && intent === "general_chat") {
-      const directHits = productRepository.search(message, orgId);
-      if (directHits.length > 0) intent = "alternative_request";
+    // 1. Clinical Emergency Safety Gate (Zero latency, evaluated locally)
+    if (detectEmergency(message)) {
+      return res.json(EMERGENCY_REPLY);
     }
 
-    // ── Step 2: Route by intent ───────────────────────────────────
-    if (intent === "symptom_query") {
-      if (detectEmergency(message)) {
-        return res.json(EMERGENCY_REPLY);
-      }
+    // 2. Build Authoritative Local SQLite Inventory Snapshot (Strictly ZERO PII)
+    const localContext = buildLocalContext(message, orgId);
 
-      const categoryRows = db
-        .prepare(
-          "SELECT DISTINCT category FROM products WHERE organization_id = ? AND category IS NOT NULL"
-        )
-        .all(repositories.organizationRepository.findById(orgId)?.id);
-      const categories = categoryRows.map((r) => r.category);
-      const categoryList = categories.length > 0 ? categories.join(", ") : "General medicines";
+    // 3. Attempt Cloud Hybrid AI Request via HTTPS to AWS Backend
+    const cloudResult = await cloudAIService.sendHybridChat({
+      message,
+      conversationHistory: Array.isArray(conversationHistory)
+        ? conversationHistory.slice(-5)
+        : [],
+      localContext,
+    });
 
-      const prompt = SYMPTOM_ANALYSIS_PROMPT
-        .replace("{CATEGORIES}", categoryList)
-        .replace("{SYMPTOMS}", message);
+    if (cloudResult.success && cloudResult.data) {
+      res.setHeader("X-Mediblix-AI-Provider", "cloud-gemini");
+      res.setHeader("X-Mediblix-AI-Model", "gemini-2.5-flash");
+      res.setHeader("X-Mediblix-AI-Fallback", "none");
+      return res.json(cloudResult.data);
+    }
 
-      let parsed;
-      let provider;
-      try {
-        const generated = await aiProvider.generateTextJSON({
-          system: SYSTEM_PROMPT,
-          prompt,
-          numPredict: 900,
-          validate: validateSymptomPayload,
-        });
-        parsed = generated.data;
-        provider = generated.provider;
-      } catch (error) {
-        return sendChatError(res, error);
-      }
-
-      const offline = provider === "local";
-      let medicines = crossReferenceInventory(parsed.medicines, orgId);
-      let alternatives = [];
-
-      if (offline) {
-        // A local model may name anything; only inventory-backed rows survive.
-        medicines = medicines.filter((med) => med.inventory.available);
-      } else {
-        const outOfStock = medicines.filter(
-          (m) => !m.inventory.available && m.inventory.stockStatus !== "Expired"
-        );
-
-        if (outOfStock.length > 0) {
-          for (const med of outOfStock) {
-            const alts = findAlternativesInSqlite(med.category, null, orgId, 3);
-            if (alts.length > 0) {
-              alternatives.push({
-                forMedicine: med.genericName,
-                alternatives: alts.map((a) => ({
-                  productId: a._id,
-                  name: a.name,
-                  category: a.category,
-                  currentStock: a.quantity,
-                  stockStatus: a.status,
-                  price: a.price,
-                  expiryDate: a.expiryDate,
-                })),
-              });
-            }
-          }
-        }
-      }
-
-      if (offline && medicines.length === 0) {
-        return res.json({
-          type: "medicine_suggestion",
-          condition: parsed.condition,
-          severity: parsed.severity,
-          doctorConsultRequired: true,
-          message:
-            "I could not safely match these symptoms to any medicine in your inventory while offline. Please advise the customer to consult a pharmacist or doctor.",
-          medicines: [],
-          alternatives: [],
-          generalAdvice: parsed.generalAdvice || "",
-          provider,
-          offline: true,
-        });
-      }
-
-      const baseMessage = parsed.doctorConsultRequired
-        ? "⚠️ These symptoms may require immediate medical attention. Please advise the customer to consult a doctor."
-        : `Based on the symptoms, this may be associated with ${parsed.condition}. Here are the recommended medicines:`;
-
-      return res.json({
-        type: "medicine_suggestion",
-        condition: parsed.condition || "General symptoms",
-        severity: parsed.severity || "mild",
-        doctorConsultRequired: parsed.doctorConsultRequired || false,
-        message: offline ? `${baseMessage}\n\n${OFFLINE_NOTE}` : baseMessage,
-        medicines,
-        alternatives,
-        generalAdvice: parsed.generalAdvice || "",
-        provider,
-        offline,
+    // Handle Cloud Rate Limit
+    if (cloudResult.rateLimited) {
+      res.setHeader("Retry-After", cloudResult.retryAfterSeconds || 60);
+      return res.status(429).json({
+        type: "error",
+        message: `Too many AI requests. Please wait ${cloudResult.retryAfterSeconds || 60} seconds before submitting another question.`,
+        retryAfterSeconds: cloudResult.retryAfterSeconds || 60,
+        provider: "cloud-gemini",
       });
     }
 
-    if (intent === "alternative_request") {
-      let medicineName = null;
+    // 4. Offline Fallback (Deterministic SQLite only — Strictly NO LOCAL AI MODEL)
+    console.log(
+      `[MedAgent] Cloud AI unavailable (${cloudResult.error || "offline"}), engaging deterministic SQLite offline mode`
+    );
+    res.setHeader("X-Mediblix-AI-Provider", "local-db");
+    res.setHeader("X-Mediblix-AI-Model", "none");
+    res.setHeader("X-Mediblix-AI-Fallback", "deterministic-sqlite");
 
-      if (online) {
-        try {
-          const extracted = await aiProvider.generateText({
-            prompt: `From the following user message, extract the medicine name they are asking an alternative for. Return ONLY the medicine name, nothing else.\n\nUser message: "${message}"`,
-            numPredict: 40,
-          });
-          medicineName = extracted.text.trim().replace(/^["']|["']$/g, "").split("\n")[0];
-        } catch {
-          // Fall through to deterministic extraction.
-        }
-      }
-
-      if (!medicineName) medicineName = extractMedicineNameOffline(message);
-      if (!medicineName) medicineName = message;
-
-      const matchedProducts = productRepository.search(medicineName, orgId);
-      const product = matchedProducts[0] || null;
-      const category = product?.category || "General";
-
-      const alts = findAlternativesInSqlite(category, medicineName, orgId, 5);
-
-      if (alts.length > 0) {
-        let rankedAlts = alts;
-        let provider = "sqlite";
-
-        if (online) {
-          const altNames = alts
-            .map((a) => `${a.name} (${a.category}, Stock: ${a.quantity}, Price: ₹${a.price})`)
-            .join("\n");
-          const rankPrompt = ALTERNATIVE_PROMPT
-            .replace("{MEDICINE_NAME}", medicineName)
-            .replace("{AVAILABLE_MEDICINES}", altNames);
-
-          try {
-            const ranking = await aiProvider.generateTextJSON({
-              system: SYSTEM_PROMPT,
-              prompt: rankPrompt,
-              numPredict: 500,
-            });
-
-            if (Array.isArray(ranking.data) && ranking.data.length > 0) {
-              rankedAlts = ranking.data
-                .map((r) => {
-                  const match = alts.find(
-                    (a) => a.name.toLowerCase() === String(r?.name || "").toLowerCase()
-                  );
-                  if (match) {
-                    return { ...match, suitabilityNote: r?.suitabilityNote || "" };
-                  }
-                  return null;
-                })
-                .filter(Boolean);
-
-              const rankedNames = rankedAlts.map((r) => r.name.toLowerCase());
-              const unranked = alts.filter((a) => !rankedNames.includes(a.name.toLowerCase()));
-              rankedAlts = [...rankedAlts, ...unranked];
-              provider = "gemini";
-            }
-          } catch {
-            // Fallback to unranked SQLite order.
-          }
-        }
-
-        return res.json({
-          type: "alternative",
-          originalMedicine: medicineName,
-          message: `Here are available alternatives for "${medicineName}":`,
-          alternatives: rankedAlts.map((a) => ({
-            productId: a._id,
-            name: a.name,
-            category: a.category,
-            currentStock: a.quantity,
-            stockStatus: a.status,
-            price: a.price,
-            expiryDate: a.expiryDate,
-            suitabilityNote: a.suitabilityNote || "",
-          })),
-          provider,
-          offline: !online,
-        });
-      }
-
-      return res.json({
-        type: "alternative",
-        originalMedicine: medicineName,
-        message: `No alternatives found for "${medicineName}" in your current inventory. You may want to create a purchase order to restock.`,
-        alternatives: [],
-        provider: "sqlite",
-        offline: !online,
-      });
-    }
-
-    if (intent === "app_guidance") {
-      try {
-        const generated = await aiProvider.generateTextJSON({
-          prompt: APP_GUIDE_KNOWLEDGE.replace("{QUESTION}", message),
-          numPredict: 600,
-          validate: validateAppGuidance,
-        });
-
-        return res.json({
-          type: "app_guidance",
-          message: generated.data.message || "I can help you navigate the Mediblix app!",
-          steps: generated.data.steps || null,
-          navigateTo: generated.data.navigateTo || null,
-          pageTitle: generated.data.pageTitle || null,
-          provider: generated.provider,
-          offline: generated.provider === "local",
-        });
-      } catch (error) {
-        const fallback = findOfflineGuide(message);
-        if (fallback) {
-          return res.json({ type: "app_guidance", ...fallback, provider: "builtin", offline: true });
-        }
-        return sendChatError(res, error);
-      }
-    }
-
-    // General chat
-    try {
-      const generated = await aiProvider.generateTextJSON({
-        prompt: GENERAL_CHAT_PROMPT.replace("{MESSAGE}", message),
-        numPredict: 200,
-      });
-
-      return res.json({
-        type: "general",
-        message:
-          generated.data?.message ||
-          "Hi! I'm MedAgent, your AI pharmacy assistant. I can help you find medicines for symptoms, suggest alternatives, or guide you through the Mediblix app.",
-        provider: generated.provider,
-        offline: generated.provider === "local",
-      });
-    } catch {
-      return res.json({
-        type: "general",
-        message:
-          "AI assistance is unavailable right now (no Gemini connection and no local model). I can still help with inventory lookups: ask for an alternative to a medicine, or open Inventory to browse products directly.",
-        provider: "builtin",
-        offline: true,
-      });
-    }
+    const offlineResponse = handleOfflineDeterministicChat({
+      message,
+      orgId,
+      localContext,
+    });
+    return res.json(offlineResponse);
   } catch (error) {
-    console.error("MedAgent Error:", error.message);
+    console.error("[MedAgent Error]", error.message || error);
     res.status(500).json({
       type: "error",
       message:
-        "I'm having trouble processing that right now. Please try again in a moment, or browse the Inventory page directly to find medicines.",
+        "An unexpected error occurred while processing your request. Please try again or check the inventory page.",
     });
   }
 };

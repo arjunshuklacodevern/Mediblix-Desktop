@@ -146,7 +146,7 @@ export async function getStatus({ force = false, probe = false } = {}) {
     },
     preferred: geminiReady ? "gemini" : localDocumentReady ? "local" : null,
     capabilities: {
-      chat: geminiReady ? "gemini" : localChatReady ? "local" : null,
+      chat: geminiReady ? "gemini" : null,
       document: geminiReady ? "gemini" : localDocumentReady ? "local" : null,
       audio: geminiReady ? "gemini" : null,
     },
@@ -159,9 +159,7 @@ function describeLocalShortfall(status) {
     return "the bundled offline AI runtime is missing from this installation";
   }
   if (!status.local.textModelReady && !status.local.visionModelReady) {
-    return status.local.setupRequired
-      ? "the offline AI models have not been downloaded yet"
-      : "the offline AI models are not installed";
+    return "offline AI model inference is disabled; an internet connection is required for Cloud AI parsing";
   }
   if (!status.local.available) return status.local.error || "the offline AI runtime is not available";
   return null;
@@ -440,25 +438,11 @@ export async function generateTextJSON({ system, prompt, numPredict = 700, valid
     }
   }
 
-  if (status.local.available && status.local.textModelReady) {
-    try {
-      await prepareLocalSlot("text");
-      const result = await localAIService.chatJSON({ system, prompt, numPredict, kind: "text" });
-      return {
-        data: validate ? validate(result.data) : result.data,
-        text: result.text,
-        provider: "local",
-        model: result.model,
-        fallbackReason: reasons.gemini ? reasons.gemini.code : null,
-        durationMs: result.durationMs,
-      };
-    } catch (error) {
-      const aiError = toAIError(error);
-      reasons.local = { code: aiError.code, message: aiError.message };
-    }
-  } else if (!status.local.available) {
-    reasons.local = { code: AI_ERROR.LOCAL_UNAVAILABLE.code, message: describeLocalShortfall(status) };
-  }
+  // Local chat LLMs disabled per TL approved architecture (Strictly NO local LLMs for chat)
+  reasons.local = {
+    code: AI_ERROR.OFFLINE_UNSUPPORTED.code,
+    message: "Local AI chat model inference is disabled. Conversational AI requires an active internet connection to connect with Mediblix Cloud.",
+  };
 
   const error = new AIError(AI_ERROR.UNAVAILABLE, unavailableMessage(status, reasons), {
     details: { reasons: buildReasonList(status, reasons) },
@@ -489,36 +473,17 @@ export async function generateText({ system, prompt, numPredict = 120 }) {
     }
   }
 
-  if (status.local.available && status.local.textModelReady) {
-    try {
-      await prepareLocalSlot("text");
-      const result = await localAIService.chatText({ system, prompt, numPredict });
-      return {
-        text: result.text,
-        provider: "local",
-        model: result.model,
-        fallbackReason: reasons.gemini ? reasons.gemini.code : null,
-      };
-    } catch (error) {
-      const aiError = toAIError(error);
-      reasons.local = { code: aiError.code, message: aiError.message };
-    }
-  } else if (!status.local.available) {
-    reasons.local = { code: AI_ERROR.LOCAL_UNAVAILABLE.code, message: describeLocalShortfall(status) };
-  }
+  // Local chat LLMs disabled per TL approved architecture (Strictly NO local LLMs for chat)
+  reasons.local = {
+    code: AI_ERROR.OFFLINE_UNSUPPORTED.code,
+    message: "Local AI chat model inference is disabled. Conversational AI requires an active internet connection to connect with Mediblix Cloud.",
+  };
 
   const error = new AIError(AI_ERROR.UNAVAILABLE, unavailableMessage(status, reasons), {
     details: { reasons: buildReasonList(status, reasons) },
   });
   error.cause = reasons.gemini || reasons.local;
   throw error;
-}
-
-/**
- * Downloads an allowlisted model through the local runtime, reporting progress.
- */
-export async function installModel(kind, onProgress) {
-  return localAIService.installModel(kind, onProgress);
 }
 
 export default {
@@ -528,5 +493,4 @@ export default {
   generateDocumentJSON,
   generateTextJSON,
   generateText,
-  installModel,
 };

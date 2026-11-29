@@ -72,12 +72,7 @@ const AIProviderBadge = ({ className = "" }) => {
     tone = "online";
     icon = <Wifi size={12} />;
     label = "Gemini ready";
-    title = "Online AI is available. Local models are used automatically if Gemini fails.";
-  } else if (localReady) {
-    tone = "local";
-    icon = <Cpu size={12} />;
-    label = `Local AI ready · ${status?.local?.textModel || "model"}`;
-    title = "Gemini is not configured. Everything runs offline on this computer.";
+    title = "Cloud AI (Gemini) is available.";
   } else if (statusFailed) {
     tone = "down";
     icon = <AlertTriangle size={12} />;
@@ -87,9 +82,7 @@ const AIProviderBadge = ({ className = "" }) => {
     tone = "down";
     icon = <AlertTriangle size={12} />;
     label = "AI unavailable";
-    title =
-      localError ||
-      "No AI provider is usable right now. Connect to the internet with a Gemini key, or start the local AI runtime.";
+    title = "Connect to the internet with an active subscription to use Cloud AI.";
   }
 
   const tones = {
