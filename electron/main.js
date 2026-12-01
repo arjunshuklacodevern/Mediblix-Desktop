@@ -27,6 +27,10 @@ const dbPaths = app.isPackaged
   ? require(path.join(process.resourcesPath, 'database', 'paths.js'))
   : require('../database/paths');
 const { getCanonicalDbPath, getInitialCredentialsPath } = dbPaths;
+const dbCredentials = app.isPackaged
+  ? require(path.join(process.resourcesPath, 'database', 'credentials.js'))
+  : require('../database/credentials');
+const { getManagerCredentialsPath, readProtectedCredentials } = dbCredentials;
 const { createLocalAISupervisor } = require('./local-ai-supervisor');
 const { createAIControlServer } = require('./ai-control-server');
 const { getHardwareProfile } = require('./hardware-profile');
@@ -36,6 +40,19 @@ const {
   shouldNotify,
   archiveCredentialsFile
 } = require('./first-run-notice');
+const { openSafeExternalUrl } = require('./external-url');
+
+// Device authentication and enrollment service
+const deviceAuthModule = app.isPackaged
+  ? require(path.join(process.resourcesPath, 'electron', 'sync', 'deviceAuth.js'))
+  : require('./sync/deviceAuth');
+const {
+  saveDeviceCredentials,
+  loadDeviceCredentials,
+  exchangeDeviceToken,
+  getCredentialsFilePath,
+  _getMemoryCache
+} = deviceAuthModule;
 
 // ─── Environment ──────────────────────────────────────────────────────────────
 const IS_DEV = !app.isPackaged && !process.argv.includes('--production');
@@ -85,17 +102,9 @@ const FRONTEND_DIST = IS_DEV
       app.isPackaged ? process.resourcesPath : __dirname,
       app.isPackaged ? 'frontend-dist' : '../frontend/dist'
     );
-const ADMIN_DIST = IS_DEV
-  ? null
-  : path.join(
-      app.isPackaged ? process.resourcesPath : __dirname,
-      app.isPackaged ? 'admin-dist' : '../admin-frontend/dist'
-    );
 
 // ─── Window references ──────────────────────────────────────────────────────
-let portalWindow = null;   // Portal selection window
-let pharmacyWindow = null; // Pharmacy Staff portal
-let adminWindow = null;    // Super Admin portal
+let pharmacyWindow = null; // Pharmacy Desktop portal (Primary)
 
 // ─── Shared window options ──────────────────────────────────────────────────
 const COMMON_WEB_PREFS = {
@@ -107,41 +116,7 @@ const COMMON_WEB_PREFS = {
   allowRunningInsecureContent: false,
 };
 
-// ─── Portal Selection Window ────────────────────────────────────────────────
-function createPortalWindow() {
-  if (portalWindow) {
-    portalWindow.focus();
-    return;
-  }
-
-  portalWindow = new BrowserWindow({
-    width: 600,
-    height: 480,
-    resizable: false,
-    maximizable: false,
-    title: 'Mediblix — Select Portal',
-    icon: getIconPath(),
-    webPreferences: COMMON_WEB_PREFS,
-    show: false,
-  });
-
-  const portalHtml = path.join(__dirname, 'portal-selector.html');
-  portalWindow.loadFile(portalHtml);
-
-  portalWindow.once('ready-to-show', () => {
-    portalWindow.show();
-  });
-
-  portalWindow.on('closed', () => {
-    portalWindow = null;
-    // If no other windows are open, quit
-    if (!pharmacyWindow && !adminWindow) {
-      app.quit();
-    }
-  });
-}
-
-// ─── Pharmacy Staff Window ──────────────────────────────────────────────────
+// ─── Pharmacy Application Window (Direct Launch) ────────────────────────────
 function createPharmacyWindow() {
   if (pharmacyWindow) {
     pharmacyWindow.focus();
@@ -159,13 +134,6 @@ function createPharmacyWindow() {
     show: false,
   });
 
-  if (IS_DEV) {
-    pharmacyWindow.loadURL(FRONTEND_DEV_URL);
-    pharmacyWindow.webContents.openDevTools({ mode: 'detach' });
-  } else {
-    pharmacyWindow.loadFile(path.join(FRONTEND_DIST, 'index.html'));
-  }
-
   pharmacyWindow.once('ready-to-show', () => {
     pharmacyWindow.show();
   });
@@ -173,40 +141,25 @@ function createPharmacyWindow() {
   pharmacyWindow.on('closed', () => {
     pharmacyWindow = null;
   });
-}
 
-// ─── Super Admin Window ────────────────────────────────────────────────────
-function createAdminWindow() {
-  if (adminWindow) {
-    adminWindow.focus();
-    return;
-  }
+  pharmacyWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
+    console.error(`[Electron] webContents failed to load (${errorCode}): ${errorDescription} [${validatedURL}]`);
+  });
 
-  adminWindow = new BrowserWindow({
-    width: 1400,
-    height: 900,
-    minWidth: 1024,
-    minHeight: 680,
-    title: 'Mediblix — Admin Portal',
-    icon: getIconPath(),
-    webPreferences: COMMON_WEB_PREFS,
-    show: false,
+  pharmacyWindow.webContents.on('render-process-gone', (event, details) => {
+    console.error('[Electron] Render process gone:', details);
   });
 
   if (IS_DEV) {
-    adminWindow.loadURL(ADMIN_DEV_URL);
-    adminWindow.webContents.openDevTools({ mode: 'detach' });
+    pharmacyWindow.loadURL(FRONTEND_DEV_URL).catch((err) => {
+      console.error('[Electron] Failed to load frontend dev URL:', err.message);
+    });
+    pharmacyWindow.webContents.openDevTools({ mode: 'detach' });
   } else {
-    adminWindow.loadFile(path.join(ADMIN_DIST, 'index.html'));
+    pharmacyWindow.loadFile(path.join(FRONTEND_DIST, 'index.html')).catch((err) => {
+      console.error('[Electron] Failed to load index.html:', err.message);
+    });
   }
-
-  adminWindow.once('ready-to-show', () => {
-    adminWindow.show();
-  });
-
-  adminWindow.on('closed', () => {
-    adminWindow = null;
-  });
 }
 
 // ─── Helper: get icon path ─────────────────────────────────────────────────
@@ -234,16 +187,8 @@ function createAppMenu() {
       label: 'File',
       submenu: [
         {
-          label: 'Portal Selector',
-          click: () => createPortalWindow(),
-        },
-        {
-          label: 'Open Pharmacy Portal',
+          label: 'New Pharmacy Window',
           click: () => createPharmacyWindow(),
-        },
-        {
-          label: 'Open Admin Portal',
-          click: () => createAdminWindow(),
         },
         { type: 'separator' },
         { role: 'quit' },
@@ -286,15 +231,9 @@ function createAppMenu() {
 
 // ─── IPC Handlers ───────────────────────────────────────────────────────────
 function setupIPC() {
-  // Portal selection
+  // Pharmacy launch
   ipcMain.on('portal:open-pharmacy', () => {
     createPharmacyWindow();
-    if (portalWindow) portalWindow.close();
-  });
-
-  ipcMain.on('portal:open-admin', () => {
-    createAdminWindow();
-    if (portalWindow) portalWindow.close();
   });
 
   // App info
@@ -330,9 +269,103 @@ function setupIPC() {
     return localAI.stopAll();
   });
 
-  // Open external links
-  ipcMain.on('shell:open-external', (event, url) => {
-    shell.openExternal(url);
+  // Open external links (strict http:/https: protocol allowlist)
+  ipcMain.on('shell:open-external', (_event, url) => {
+    openSafeExternalUrl(url, (safeUrl) => shell.openExternal(safeUrl));
+  });
+
+  // Device enrollment status
+  ipcMain.handle('device:get-status', async () => {
+    try {
+      const creds = loadDeviceCredentials();
+      const isLocallyEnrolled = Boolean(creds && creds.deviceId && creds.enrollmentKey);
+
+      // Check if memory token cache holds a valid, unexpired live cloud token
+      const memCache = typeof _getMemoryCache === 'function' ? _getMemoryCache() : null;
+      const isCloudAuthenticated = Boolean(
+        memCache &&
+        memCache.token &&
+        memCache.expiresAt &&
+        new Date(memCache.expiresAt) > new Date()
+      );
+
+      return {
+        isEnrolled: isLocallyEnrolled,
+        isCloudAuthenticated,
+        deviceId: creds?.deviceId || null,
+        source: creds?.source || 'none'
+      };
+    } catch (err) {
+      return {
+        isEnrolled: false,
+        isCloudAuthenticated: false,
+        deviceId: null,
+        error: err.message
+      };
+    }
+  });
+
+  // Device activation / pairing
+  ipcMain.handle('device:activate', async (_event, params = {}) => {
+    const deviceId = typeof params.deviceId === 'string' ? params.deviceId.trim() : '';
+    const enrollmentKey = typeof params.enrollmentKey === 'string' ? params.enrollmentKey.trim() : '';
+
+    if (!deviceId) {
+      return { success: false, error: 'Device ID is required.' };
+    }
+    if (!enrollmentKey) {
+      return { success: false, error: 'Enrollment Key is required.' };
+    }
+
+    if (!/^MDEV-[A-F0-9]{12}$/i.test(deviceId)) {
+      return { success: false, error: 'Invalid Device ID format. Expected format: MDEV-XXXXXXXXXXXX' };
+    }
+    if (!/^mbx_sec_[a-f0-9]{64}$/i.test(enrollmentKey)) {
+      return { success: false, error: 'Invalid Enrollment Key format. Expected format: mbx_sec_...' };
+    }
+
+    const credPath = getCredentialsFilePath();
+    const preExistingCredsExisted = fs.existsSync(credPath);
+    let newlyCreatedFile = false;
+
+    try {
+      if (!preExistingCredsExisted) {
+        newlyCreatedFile = true;
+      }
+
+      // 1. Securely store credentials using DPAPI and Windows SID ACLs
+      saveDeviceCredentials(deviceId, enrollmentKey);
+
+      // 2. Perform live authentication exchange with Cloud Backend (POST /api/sync/auth/token)
+      // Validates organization and active subscription status; caches token in memory
+      const tokenResult = await exchangeDeviceToken({
+        credentials: {
+          deviceId,
+          enrollmentKey
+        }
+      });
+
+      return {
+        success: true,
+        deviceId,
+        organizationId: tokenResult.organizationId || null,
+        message: 'Device successfully activated and paired with Cloud organization.'
+      };
+    } catch (err) {
+      // Mandatory Correction 1: Only clean up a credential file newly created by that exact attempt.
+      // Never delete or overwrite existing device credentials when an activation attempt fails.
+      if (newlyCreatedFile && fs.existsSync(credPath)) {
+        try {
+          fs.unlinkSync(credPath);
+        } catch (_) {}
+      }
+
+      return {
+        success: false,
+        error: err.message || 'Device activation failed. Please verify credentials and connectivity.',
+        code: err.code || 'ACTIVATION_FAILED'
+      };
+    }
   });
 }
 
@@ -353,40 +386,62 @@ async function notifyFirstRunCredentials() {
     const health = await checkBackendHealth(Number(process.env.PORT) || DEFAULT_PORT, null);
     if (!health.isHealthy || !health.provisionedAdmin) return;
 
-    const credPath = getInitialCredentialsPath();
-    if (!fs.existsSync(credPath)) return;
+    let credentials = null;
+    let credPath = null;
 
-    const credentials = parseCredentials(fs.readFileSync(credPath, 'utf8'));
+    // 1. Retrieve through DPAPI from protected manager credentials file
+    const managerCredPath = getManagerCredentialsPath();
+    if (fs.existsSync(managerCredPath)) {
+      try {
+        const pkg = readProtectedCredentials(managerCredPath);
+        if (pkg && pkg.email && pkg.password) {
+          credentials = { email: pkg.email, password: pkg.password };
+          credPath = managerCredPath;
+        }
+      } catch (dpapiErr) {
+        console.error('[Electron] Failed to read protected manager credentials via DPAPI:', dpapiErr.message);
+      }
+    }
+
+    // 2. Legacy plaintext fallback if present from prior versions
+    if (!credentials) {
+      const legacyCredPath = getInitialCredentialsPath();
+      if (fs.existsSync(legacyCredPath)) {
+        credentials = parseCredentials(fs.readFileSync(legacyCredPath, 'utf8'));
+        credPath = legacyCredPath;
+      }
+    }
+
     if (!shouldNotify({ provisionedAdmin: true, credentials, alreadyHandled: firstRunNoticeHandled })) {
       return;
     }
 
+    // Display initial Pharmacy Manager credentials strictly through native modal dialog
     dialog.showMessageBoxSync({
       type: 'info',
-      title: 'Mediblix — Administrator Account',
-      message: 'Initial Administrator Account Generated',
+      title: 'Mediblix Desktop — Pharmacy Manager Account',
+      message: 'Initial Pharmacy Manager Account Provisioned',
       detail: [
-        'A unique administrator account has been created for your installation:\n',
+        'A secure Pharmacy Manager account has been provisioned on this device:\n',
         `Email:    ${credentials.email}`,
         `Password: ${credentials.password}\n`,
-        `These credentials are saved at:\n${credPath}\n`,
-        'Please log in to the Super Admin portal and update your password.'
+        'Please log in and update your password immediately.',
+        'Business and AI operations will remain locked until your password is changed.'
       ].join('\n'),
-      buttons: ['OK']
+      buttons: ['I Have Copied These Credentials']
     });
 
-    // Marked handled before archiving: a displayed dialog must never repeat,
-    // even if the archive step below fails.
+    // Mark handled to prevent any replay
     firstRunNoticeHandled = true;
 
-    const archive = archiveCredentialsFile(credPath);
-    if (archive.archived) {
-      console.log('[Electron] First-run credentials archived:', archive.path);
-    } else {
-      console.warn('[Electron] Could not archive first-run credentials:', archive.error);
+    // Archive legacy plaintext file if one was used
+    if (credPath && credPath.endsWith('.txt')) {
+      const archive = archiveCredentialsFile(credPath);
+      if (archive.archived) {
+        console.log('[Electron] Legacy first-run credentials archived:', archive.path);
+      }
     }
   } catch (err) {
-    // The credentials file is left untouched, so they are not lost.
     console.error('[Electron] Credential notification error:', err.message);
   }
 }
@@ -477,7 +532,7 @@ app.whenReady().then(async () => {
       }, 5000);
     }
 
-    createPortalWindow();
+    createPharmacyWindow();
   } catch (err) {
     console.error('[Electron] Fatal startup error:', err);
     try {
@@ -493,7 +548,7 @@ app.whenReady().then(async () => {
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createPortalWindow();
+      createPharmacyWindow();
     }
   });
 });
@@ -567,8 +622,8 @@ app.on('web-contents-created', (event, contents) => {
   contents.setWindowOpenHandler(({ url }) => {
     // Allow devtools
     if (url.startsWith('devtools://')) return { action: 'allow' };
-    // Open external links in default browser
-    shell.openExternal(url);
+    // Open safe http:/https: external links in default browser
+    openSafeExternalUrl(url, (safeUrl) => shell.openExternal(safeUrl));
     return { action: 'deny' };
   });
 

@@ -16,6 +16,7 @@ import { AI_ERROR, AIError, isAIError, toAIError } from "./aiErrors.js";
 import geminiService from "./geminiService.js";
 import localAIService from "./localAIService.js";
 import documentProcessor from "./documentProcessor.js";
+import offlineInvoiceParser from "./offlineInvoiceParser.js";
 import { parseLooseJSON } from "./extractionValidator.js";
 
 const INTERNET_CACHE_MS = 15000;
@@ -25,7 +26,7 @@ const GEMINI_PROBE_URL = "https://generativelanguage.googleapis.com/";
 const GEMINI_TIMEOUT_MS = Number(process.env.MEDIBLIX_GEMINI_TIMEOUT_MS || 45000);
 
 let internetCache = { at: 0, value: null };
-let geminiCooldown = { until: 0, code: null, message: null };
+let geminiCooldown = { until: 0, code: null, message: null, retryable: false, details: null };
 let lastLocalSlot = null;
 
 /**
@@ -67,7 +68,7 @@ export async function probeInternet({ force = false } = {}) {
 
 export function resetCaches() {
   internetCache = { at: 0, value: null };
-  geminiCooldown = { until: 0, code: null, message: null };
+  geminiCooldown = { until: 0, code: null, message: null, retryable: false, details: null };
   localAIService.resetHealthCache();
 }
 
@@ -77,17 +78,27 @@ function geminiCoolingDown() {
 
 function markGeminiFailure(error) {
   if (!error?.code) return;
+  const retryAfterSec = error.details?.retryAfterSeconds;
   const long = error.code === AI_ERROR.GEMINI_AUTH.code || error.code === AI_ERROR.GEMINI_QUOTA.code;
+  const durationMs =
+    Number.isFinite(retryAfterSec) && retryAfterSec > 0
+      ? Math.min(Math.max(retryAfterSec * 1000, 15000), GEMINI_COOLDOWN_LONG_MS)
+      : long
+        ? GEMINI_COOLDOWN_LONG_MS
+        : GEMINI_COOLDOWN_SHORT_MS;
+
   geminiCooldown = {
-    until: Date.now() + (long ? GEMINI_COOLDOWN_LONG_MS : GEMINI_COOLDOWN_SHORT_MS),
+    until: Date.now() + durationMs,
     code: error.code,
     message: error.message,
+    retryable: Boolean(error.retryable),
+    details: error.details || null,
   };
 }
 
 function clearGeminiFailure() {
   if (geminiCooldown.until !== 0) {
-    geminiCooldown = { until: 0, code: null, message: null };
+    geminiCooldown = { until: 0, code: null, message: null, retryable: false, details: null };
   }
 }
 
@@ -167,14 +178,23 @@ function describeLocalShortfall(status) {
 
 function unavailableMessage(status, reasons, { needVision = false } = {}) {
   const parts = [];
+  const isQuotaError =
+    reasons.gemini?.code === AI_ERROR.GEMINI_QUOTA.code ||
+    (status.gemini.coolingDown && status.gemini.cooldownCode === AI_ERROR.GEMINI_QUOTA.code);
 
   if (!status.gemini.configured) {
     parts.push("online AI (Gemini) is not configured because GEMINI_API_KEY is missing");
   } else if (!status.internet) {
     parts.push("online AI (Gemini) needs an internet connection, which is not available");
   } else if (status.gemini.coolingDown) {
+    if (isQuotaError) {
+      return status.gemini.cooldownMessage || "The Gemini API quota or rate limit has been reached. Try again later.";
+    }
     parts.push(`online AI (Gemini) is paused after an error: ${status.gemini.cooldownMessage || status.gemini.cooldownCode}`);
   } else if (reasons.gemini) {
+    if (isQuotaError) {
+      return reasons.gemini.message;
+    }
     parts.push(`online AI (Gemini) failed: ${reasons.gemini.message}`);
   }
 
@@ -188,6 +208,40 @@ function unavailableMessage(status, reasons, { needVision = false } = {}) {
   }
 
   return `AI is not available right now: ${parts.join("; ")}.`;
+}
+
+function buildProviderFailureError(status, reasons, { feature = "document", needVision = false, geminiError = null } = {}) {
+  const coolingQuota = status.gemini.coolingDown && status.gemini.cooldownCode === AI_ERROR.GEMINI_QUOTA.code;
+  const freshQuota = geminiError?.code === AI_ERROR.GEMINI_QUOTA.code || reasons.gemini?.code === AI_ERROR.GEMINI_QUOTA.code;
+
+  if (freshQuota || coolingQuota) {
+    const sourceDetails = freshQuota ? geminiError?.details : geminiCooldown.details;
+    const retryAfterSec = coolingQuota
+      ? Math.max(1, Math.ceil((geminiCooldown.until - Date.now()) / 1000))
+      : sourceDetails?.retryAfterSeconds;
+    const retryable = freshQuota ? Boolean(geminiError?.retryable) : Boolean(geminiCooldown.retryable);
+    const message = unavailableMessage(status, reasons, { needVision });
+    const err = new AIError(AI_ERROR.GEMINI_QUOTA, message, {
+      provider: "gemini",
+      retryable,
+      details: {
+        ...(sourceDetails || {}),
+        ...(Number.isFinite(retryAfterSec) ? { retryAfterSeconds: retryAfterSec } : {}),
+        reasons: buildReasonList(status, reasons),
+        feature,
+      },
+    });
+    err.cause = reasons.gemini || reasons.local;
+    return err;
+  }
+
+  const combined = new AIError(
+    AI_ERROR.UNAVAILABLE,
+    unavailableMessage(status, reasons, { needVision }),
+    { details: { reasons: buildReasonList(status, reasons), feature } }
+  );
+  combined.cause = reasons.gemini || reasons.local;
+  return combined;
 }
 
 function nameTokens(name) {
@@ -241,17 +295,33 @@ function isClientInputError(error) {
  * @param {Function} params.validate     validator returning the normalised value
  * @param {string} [params.feature]      'invoice' | 'bill' (used for messaging)
  */
+function shouldUseOfflineInvoiceFallback(status, lastGeminiError) {
+  if (!status.gemini.configured) return false;
+  if (!status.internet) return true;
+  if (status.gemini.coolingDown && status.gemini.cooldownCode !== AI_ERROR.GEMINI_AUTH.code) {
+    return true;
+  }
+  if (!lastGeminiError) return false;
+  return (
+    lastGeminiError.code === AI_ERROR.GEMINI_QUOTA.code ||
+    lastGeminiError.code === AI_ERROR.GEMINI_UNAVAILABLE.code ||
+    lastGeminiError.code === AI_ERROR.GEMINI_EMPTY.code ||
+    lastGeminiError.code === AI_ERROR.TIMEOUT.code ||
+    lastGeminiError.code === AI_ERROR.OFFLINE.code
+  );
+}
+
 export async function generateDocumentJSON({ prompt, inputs, validate, feature = "document" }) {
   const status = await getStatus();
   const reasons = { gemini: null, local: null };
+  let lastGeminiError = null;
   let localNeedVision = false;
 
-  if (!status.gemini.available && !status.local.available) {
-    throw new AIError(
-      AI_ERROR.UNAVAILABLE,
-      unavailableMessage(status, reasons),
-      { details: { reasons: buildReasonList(status, reasons) } }
-    );
+  const canTryOfflineDeterministic =
+    feature === "invoice" && !status.local.available && shouldUseOfflineInvoiceFallback(status, null);
+
+  if (!status.gemini.available && !status.local.available && !canTryOfflineDeterministic) {
+    throw buildProviderFailureError(status, reasons, { feature });
   }
 
   // ── 1. Online provider (preferred) ────────────────────────────────
@@ -268,6 +338,7 @@ export async function generateDocumentJSON({ prompt, inputs, validate, feature =
     } catch (error) {
       const aiError = toAIError(error);
       if (isClientInputError(aiError)) throw aiError;
+      lastGeminiError = aiError;
       reasons.gemini = { code: aiError.code, message: aiError.message };
       markGeminiFailure(aiError);
     }
@@ -374,18 +445,52 @@ export async function generateDocumentJSON({ prompt, inputs, validate, feature =
         needsVisionModel: localNeedVision || /vision model/i.test(aiError.message || ""),
       };
     }
+  } else if (feature === "invoice" && shouldUseOfflineInvoiceFallback(status, lastGeminiError)) {
+    // ── 2b. Deterministic zero-LLM offline fallback (PDF text + Windows OCR) ──
+    try {
+      const offlineResult = await offlineInvoiceParser.parseInvoiceOffline(inputs);
+      const fallbackReason =
+        reasons.gemini?.code ||
+        (status.gemini.coolingDown ? status.gemini.cooldownCode : !status.internet ? AI_ERROR.OFFLINE.code : null);
+
+      return {
+        data: offlineResult.data,
+        provider: offlineResult.provider,
+        model: offlineResult.model,
+        mode: offlineResult.mode,
+        fallbackReason,
+      };
+    } catch (error) {
+      const aiError = toAIError(error);
+      if (isClientInputError(aiError)) throw aiError;
+      if (aiError.code === AI_ERROR.INVALID_OUTPUT.code) {
+        const geminiReason =
+          reasons.gemini?.code || (status.gemini.coolingDown ? status.gemini.cooldownCode : null);
+        throw new AIError(AI_ERROR.INVALID_OUTPUT, aiError.message, {
+          provider: aiError.provider || "offline",
+          details: {
+            ...(aiError.details || {}),
+            fallbackAttempted: true,
+            canManualEdit: true,
+            ...(geminiReason ? { geminiReason } : {}),
+          },
+        });
+      }
+      reasons.local = {
+        code: aiError.code,
+        message: aiError.message,
+      };
+    }
   } else {
     reasons.local = { code: AI_ERROR.LOCAL_UNAVAILABLE.code, message: describeLocalShortfall(status) };
   }
 
   // ── 3. Neither provider produced usable output ───────────────────
-  const combined = new AIError(
-    AI_ERROR.UNAVAILABLE,
-    unavailableMessage(status, reasons, { needVision: Boolean(reasons.local?.needsVisionModel) || localNeedVision }),
-    { details: { reasons: buildReasonList(status, reasons), feature } }
-  );
-  combined.cause = reasons.gemini || reasons.local;
-  throw combined;
+  throw buildProviderFailureError(status, reasons, {
+    feature,
+    needVision: Boolean(reasons.local?.needsVisionModel) || localNeedVision,
+    geminiError: lastGeminiError,
+  });
 }
 
 function buildReasonList(status, reasons) {
@@ -415,6 +520,7 @@ function buildReasonList(status, reasons) {
 export async function generateTextJSON({ system, prompt, numPredict = 700, validate = null }) {
   const status = await getStatus();
   const reasons = { gemini: null, local: null };
+  let lastGeminiError = null;
 
   if (status.gemini.available) {
     try {
@@ -433,6 +539,7 @@ export async function generateTextJSON({ system, prompt, numPredict = 700, valid
       };
     } catch (error) {
       const aiError = toAIError(error);
+      lastGeminiError = aiError;
       reasons.gemini = { code: aiError.code, message: aiError.message };
       markGeminiFailure(aiError);
     }
@@ -444,11 +551,7 @@ export async function generateTextJSON({ system, prompt, numPredict = 700, valid
     message: "Local AI chat model inference is disabled. Conversational AI requires an active internet connection to connect with Mediblix Cloud.",
   };
 
-  const error = new AIError(AI_ERROR.UNAVAILABLE, unavailableMessage(status, reasons), {
-    details: { reasons: buildReasonList(status, reasons) },
-  });
-  error.cause = reasons.gemini || reasons.local;
-  throw error;
+  throw buildProviderFailureError(status, reasons, { feature: "chat", geminiError: lastGeminiError });
 }
 
 /**
@@ -457,6 +560,7 @@ export async function generateTextJSON({ system, prompt, numPredict = 700, valid
 export async function generateText({ system, prompt, numPredict = 120 }) {
   const status = await getStatus();
   const reasons = { gemini: null, local: null };
+  let lastGeminiError = null;
 
   if (status.gemini.available) {
     try {
@@ -468,6 +572,7 @@ export async function generateText({ system, prompt, numPredict = 120 }) {
       return { text, provider, model, fallbackReason: null };
     } catch (error) {
       const aiError = toAIError(error);
+      lastGeminiError = aiError;
       reasons.gemini = { code: aiError.code, message: aiError.message };
       markGeminiFailure(aiError);
     }
@@ -479,11 +584,7 @@ export async function generateText({ system, prompt, numPredict = 120 }) {
     message: "Local AI chat model inference is disabled. Conversational AI requires an active internet connection to connect with Mediblix Cloud.",
   };
 
-  const error = new AIError(AI_ERROR.UNAVAILABLE, unavailableMessage(status, reasons), {
-    details: { reasons: buildReasonList(status, reasons) },
-  });
-  error.cause = reasons.gemini || reasons.local;
-  throw error;
+  throw buildProviderFailureError(status, reasons, { feature: "chat", geminiError: lastGeminiError });
 }
 
 export default {

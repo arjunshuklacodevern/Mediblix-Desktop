@@ -16,6 +16,7 @@
 
 import path from "path";
 import fs from "fs";
+import os from "os";
 import { fileURLToPath } from "url";
 import http from "http";
 import express from "express";
@@ -32,9 +33,10 @@ process.env.JWT_SECRET = "mediblix_desktop_test_jwt_secret_2026";
 process.env.ADMIN_EMAIL = "admin@mediblix.local";
 process.env.ADMIN_PASSWORD = "TestAdminPassword2026!";
 
-const testDbPath = path.join(__dirname, "test_auth_products.db");
+const testTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mediblix-auth-prod-"));
+const testDbPath = path.join(testTempDir, "test_auth_products.db");
 
-// Cleanup leftover test DB if exists
+// Cleanup isolated temporary test artifacts
 function cleanDbFiles() {
   for (const ext of ["", "-wal", "-shm"]) {
     const f = testDbPath + ext;
@@ -46,8 +48,20 @@ function cleanDbFiles() {
       }
     }
   }
+  const stagedCreds = path.join(testTempDir, "INITIAL_MANAGER_CREDENTIALS.bin");
+  if (fs.existsSync(stagedCreds)) {
+    try {
+      fs.unlinkSync(stagedCreds);
+    } catch (e) {
+      // ignore
+    }
+  }
+  try {
+    fs.rmSync(testTempDir, { recursive: true, force: true });
+  } catch (e) {
+    // ignore
+  }
 }
-cleanDbFiles();
 
 // Initialize isolated SQLite DB
 const { initDatabase, closeDatabase } = require("../../database/db.js");

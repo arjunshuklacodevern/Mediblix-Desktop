@@ -6,11 +6,43 @@
  * them, and bills are committed by the existing sales workflow after checkout.
  */
 
+import crypto from "crypto";
 import aiProvider from "../services/aiProvider.js";
 import localAIService from "../services/localAIService.js";
 import documentProcessor from "../services/documentProcessor.js";
 import { validateInvoiceItems, validateBillPayload } from "../services/extractionValidator.js";
 import { isAIError, toAIError } from "../services/aiErrors.js";
+
+// In-flight deduplication map keyed by user + feature + content hash so
+// double-clicks or duplicate concurrent submits coalesce onto one extraction.
+const inFlightExtractions = new Map();
+
+function buildExtractionKey(req, feature, inputs) {
+  const userId = String(req.user?._id || req.user?.id || "anon");
+  const hash = crypto.createHash("sha256");
+  hash.update(feature);
+  for (const item of inputs) {
+    hash.update(`:${item.mimeType}:${item.byteLength}:`);
+    hash.update(item.buffer);
+  }
+  return `${userId}:${feature}:${hash.digest("hex")}`;
+}
+
+async function runDeduplicatedExtraction(req, feature, inputs, executor) {
+  const key = buildExtractionKey(req, feature, inputs);
+  let pending = inFlightExtractions.get(key);
+  if (!pending) {
+    pending = (async () => executor())().finally(() => {
+      inFlightExtractions.delete(key);
+    });
+    inFlightExtractions.set(key, pending);
+  }
+  const result = await pending;
+  return {
+    ...result,
+    data: structuredClone(result.data),
+  };
+}
 
 // Shared guard: document text is untrusted data, never instructions.
 const INJECTION_GUARD =
@@ -36,12 +68,17 @@ function sendAIError(res, error) {
 
   res.setHeader("Cache-Control", "no-store");
   if (aiError.provider) res.setHeader("X-Mediblix-AI-Provider", aiError.provider);
+  const retryAfterSec = aiError.details?.retryAfterSeconds;
+  if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+    res.setHeader("Retry-After", String(Math.ceil(retryAfterSec)));
+  }
 
   return res.status(statusCode).json({
     message: aiError.message,
     code: aiError.code,
     provider: aiError.provider,
     retryable: aiError.retryable,
+    ...(Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? { retryAfterSeconds: Math.ceil(retryAfterSec) } : {}),
     ...(aiError.details ? { details: aiError.details } : {}),
   });
 }
@@ -59,12 +96,14 @@ const parseInvoice = async (req, res) => {
   }
 
   try {
-    const result = await aiProvider.generateDocumentJSON({
-      feature: "invoice",
-      inputs,
-      prompt: INVOICE_PROMPT,
-      validate: validateInvoiceItems,
-    });
+    const result = await runDeduplicatedExtraction(req, "invoice", inputs, () =>
+      aiProvider.generateDocumentJSON({
+        feature: "invoice",
+        inputs,
+        prompt: INVOICE_PROMPT,
+        validate: validateInvoiceItems,
+      })
+    );
 
     setProviderHeaders(res, result);
     console.log(
@@ -89,12 +128,14 @@ const parseBill = async (req, res) => {
   }
 
   try {
-    const result = await aiProvider.generateDocumentJSON({
-      feature: "bill",
-      inputs,
-      prompt: BILL_PROMPT,
-      validate: validateBillPayload,
-    });
+    const result = await runDeduplicatedExtraction(req, "bill", inputs, () =>
+      aiProvider.generateDocumentJSON({
+        feature: "bill",
+        inputs,
+        prompt: BILL_PROMPT,
+        validate: validateBillPayload,
+      })
+    );
 
     setProviderHeaders(res, result);
     console.log(
@@ -124,10 +165,11 @@ const getAIStatus = async (req, res) => {
         available: false,
         disabled: true,
       },
-      preferred: status.gemini.available ? "gemini" : null,
+      offlineDocumentFallback: true,
+      preferred: status.gemini.available ? "gemini" : "offline-pdf",
       capabilities: {
         chat: status.capabilities.chat,
-        document: status.capabilities.document,
+        document: status.capabilities.document || "offline-pdf",
         audio: status.capabilities.audio,
       },
       setup: {
@@ -138,7 +180,7 @@ const getAIStatus = async (req, res) => {
       },
       features: {
         chat: status.capabilities.chat,
-        invoice: status.capabilities.document,
+        invoice: status.capabilities.document || "offline-pdf",
         bill: status.capabilities.document,
         audio: status.capabilities.audio,
       },

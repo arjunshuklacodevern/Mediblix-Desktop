@@ -49,7 +49,14 @@ const AIProviderBadge = ({ className = "" }) => {
   let title = "Checking which AI providers are available.";
 
   if (lastUsed) {
-    if (lastUsed.provider === "local") {
+    if (lastUsed.provider === "offline-pdf" || lastUsed.provider === "offline-ocr") {
+      tone = "local";
+      icon = <Cpu size={12} />;
+      label = lastUsed.provider === "offline-ocr" ? "Offline OCR" : "Offline PDF";
+      title = lastUsed.fallback
+        ? `Parsed offline (${label}) after online AI fallback (${lastUsed.fallback}). Review extracted rows before saving.`
+        : `Parsed offline on this computer using ${label}. No internet needed.`;
+    } else if (lastUsed.provider === "local") {
       tone = "local";
       icon = <Cpu size={12} />;
       const model = lastUsed.model || status?.local?.textModel || "local model";

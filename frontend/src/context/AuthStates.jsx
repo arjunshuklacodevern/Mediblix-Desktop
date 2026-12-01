@@ -3,6 +3,7 @@ import AuthContext from "./AuthContext";
 import axios from "axios";
 import FrozenAccountModal from "../components/FrozenAccountModal";
 import ExpiredSubscriptionModal from "../components/ExpiredSubscriptionModal";
+import MandatoryPasswordChangeModal from "../components/MandatoryPasswordChangeModal";
 
 const AuthState = (props) => {
   const [user, setUser] = useState(null);
@@ -231,6 +232,14 @@ const AuthState = (props) => {
         onLogout={logout}
         organizationName={expiredInfo.organizationName || user?.organization?.name}
         expiresAt={expiredInfo.expiresAt}
+      />
+      <MandatoryPasswordChangeModal
+        isOpen={Boolean(user?.mustChangePassword)}
+        user={user}
+        onSuccess={(updatedUser) => {
+          setUser(updatedUser);
+        }}
+        onLogout={logout}
       />
     </AuthContext.Provider>
   );

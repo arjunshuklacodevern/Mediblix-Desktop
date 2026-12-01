@@ -26,6 +26,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     stop: () => ipcRenderer.invoke('localai:stop'),
   },
 
+  // Device authentication and enrollment
+  deviceAuth: {
+    getStatus: () => ipcRenderer.invoke('device:get-status'),
+    activate: (credentials) => ipcRenderer.invoke('device:activate', credentials),
+  },
+
   // Open external links safely
   openExternal: (url) => ipcRenderer.send('shell:open-external', url),
 

@@ -62,18 +62,26 @@ function makeRequest(urlStr, options = {}, body = null) {
 }
 
 /**
- * Reads sync metadata key-value from SQLite
+ * Reads sync metadata key-value from SQLite.
+ * Isolated from Electron main process to prevent native C++ ABI collisions.
  */
 function getSyncMetadata(key) {
+  if (typeof process !== 'undefined' && process.type === 'browser') {
+    return null;
+  }
   const db = getDatabase();
   const row = db.prepare('SELECT value FROM sync_metadata WHERE key = ?').get(key);
   return row ? row.value : null;
 }
 
 /**
- * Sets sync metadata key-value in SQLite
+ * Sets sync metadata key-value in SQLite.
+ * Isolated from Electron main process to prevent native C++ ABI collisions.
  */
 function setSyncMetadata(key, value) {
+  if (typeof process !== 'undefined' && process.type === 'browser') {
+    return;
+  }
   const db = getDatabase();
   db.prepare(`
     INSERT INTO sync_metadata (key, value, updated_at)

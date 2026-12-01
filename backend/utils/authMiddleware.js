@@ -86,6 +86,32 @@ const protect = asyncHandler(async (req, res, next) => {
       const { password, ...safeUser } = user;
       req.user = safeUser;
 
+      // Mandatory initial password change gate:
+      // Block all operational and AI endpoints until initial password is changed.
+      // Strictly exempts exact /api/users endpoints with their designated HTTP methods:
+      //   - POST /api/users/change-initial-password
+      //   - POST /api/users/logout
+      //   - GET  /api/users/me
+      if (user.mustChangePassword) {
+        const method = (req.method || "").toUpperCase();
+        // Resolve full normalized route path without query strings or trailing slashes
+        const basePath = req.baseUrl || "";
+        const subPath = req.path || "";
+        const fullPath = (basePath ? `${basePath}${subPath}` : (req.originalUrl || req.url || "").split("?")[0]).replace(/\/+$/, "");
+
+        const isExempt =
+          (method === "POST" && fullPath === "/api/users/change-initial-password") ||
+          (method === "POST" && fullPath === "/api/users/logout") ||
+          (method === "GET" && fullPath === "/api/users/me");
+
+        if (!isExempt) {
+          return res.status(403).json({
+            message: "Mandatory password change required before accessing pharmacy operations.",
+            mustChangePassword: true,
+          });
+        }
+      }
+
       next();
     } catch (error) {
       res.status(401);

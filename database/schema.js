@@ -20,7 +20,7 @@
  *  - Dedicated schema_migrations table for safe incremental migrations.
  */
 
-const CURRENT_SCHEMA_VERSION = 3;
+const CURRENT_SCHEMA_VERSION = 4;
 
 const MIGRATIONS = [
   {
@@ -352,6 +352,29 @@ const MIGRATIONS = [
         created_at TEXT DEFAULT (datetime('now'))
       );
       CREATE INDEX IF NOT EXISTS idx_sale_revisions_sale ON sale_revisions(sale_id);
+    `
+  },
+  {
+    version: 4,
+    name: "004_desktop_metadata_and_manager_onboarding",
+    up: `
+      -- Application metadata table for installation state, device lock, and onboarding status
+      CREATE TABLE IF NOT EXISTS app_metadata (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT DEFAULT (datetime('now'))
+      );
+
+      -- Must-change-password flag for users (Pharmacy Manager first-run onboarding)
+      ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0;
+      CREATE INDEX IF NOT EXISTS idx_users_must_change_pwd ON users(must_change_password);
+
+      -- If upgrading an existing database that already contains established administrative accounts,
+      -- mark provisioning_status as completed so existing accounts are preserved untouched.
+      INSERT OR IGNORE INTO app_metadata (key, value)
+      SELECT 'provisioning_status', 'completed'
+      WHERE EXISTS (SELECT 1 FROM users WHERE role IN ('org_admin', 'superadmin') OR is_admin = 1);
     `
   }
 ];

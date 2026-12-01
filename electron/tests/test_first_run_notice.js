@@ -177,7 +177,9 @@ test('real filesystem: content preserved, original removed, mode 600', () => {
   assert.strictEqual(result.archived, true);
   assert.strictEqual(fs.existsSync(credPath), false, 'original must be moved, not left in place');
   assert.strictEqual(fs.readFileSync(result.path, 'utf8'), CREDENTIAL_FILE, 'content must be identical');
-  assert.strictEqual(fs.statSync(result.path).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') {
+    assert.strictEqual(fs.statSync(result.path).mode & 0o777, 0o600);
+  }
 
   fs.rmSync(dir, { recursive: true, force: true });
 });

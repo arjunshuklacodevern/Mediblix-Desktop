@@ -44,6 +44,12 @@ function normalizeMime(value) {
   return String(value || "").split(";")[0].trim().toLowerCase();
 }
 
+function hasPdfSignature(buffer) {
+  if (!buffer || buffer.length < 5) return false;
+  const head = buffer.subarray(0, Math.min(buffer.length, 1024)).toString("latin1");
+  return head.includes("%PDF-");
+}
+
 function sniffKind(buffer, declaredMime) {
   if (buffer.length >= 5 && buffer.subarray(0, 5).toString("latin1") === "%PDF-") {
     return { kind: "pdf", mimeType: "application/pdf" };
@@ -62,7 +68,11 @@ function sniffKind(buffer, declaredMime) {
     return { kind: "image", mimeType: "image/webp" };
   }
 
-  if (declaredMime === "application/pdf") return { kind: "pdf", mimeType: declaredMime };
+  if (declaredMime === "application/pdf") {
+    return hasPdfSignature(buffer)
+      ? { kind: "pdf", mimeType: declaredMime }
+      : { kind: "invalid_pdf", mimeType: declaredMime };
+  }
   if (IMAGE_MIMES.has(declaredMime)) return { kind: "image", mimeType: declaredMime };
   if (AUDIO_MIMES.has(declaredMime)) return { kind: "audio", mimeType: declaredMime };
 
@@ -117,6 +127,13 @@ export function normalizeInputs(body = {}) {
     totalBytes += buffer.length;
     const declaredMime = normalizeMime(entry.mimeType);
     const { kind, mimeType } = sniffKind(buffer, declaredMime);
+
+    if (kind === "invalid_pdf") {
+      throw new AIError(
+        AI_ERROR.INPUT_INVALID,
+        `File ${index + 1} is not a valid PDF (missing %PDF- header). It may be corrupted or renamed.`
+      );
+    }
 
     if (kind === "other") {
       throw new AIError(

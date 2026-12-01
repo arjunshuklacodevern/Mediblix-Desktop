@@ -31,6 +31,7 @@ const AIImport = () => {
   const [expectedDeliveryDate, setExpectedDeliveryDate] = useState("");
   const [toast, setToast] = useState(null);
   const [error, setError] = useState(null);
+  const [offlineNotice, setOfflineNotice] = useState(null);
 
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
   const [isMinimized, setIsMinimized] = useState(false);
@@ -54,6 +55,7 @@ const AIImport = () => {
   const audioChunksRef = useRef([]);
   const recordingTimerRef = useRef(null);
   const audioPreviewRef = useRef(null);
+  const parseInFlightRef = useRef(false);
 
   const [activeInputRowIndex, setActiveInputRowIndex] = useState(null);
 
@@ -195,10 +197,12 @@ const AIImport = () => {
   };
 
   const handleAnalyzeMultipleRecordings = async () => {
-    if (audioRecordings.length === 0) return;
+    if (audioRecordings.length === 0 || parseInFlightRef.current || analyzing) return;
+    parseInFlightRef.current = true;
     setAnalyzing(true);
     setAnalysisStep(0);
     setError(null);
+    setOfflineNotice(null);
 
     try {
       const base64Files = await Promise.all(
@@ -231,9 +235,27 @@ const AIImport = () => {
     } catch (err) {
       setError(err.response?.data?.message || err.message || "Failed to analyze recordings.");
     } finally {
+      parseInFlightRef.current = false;
       setAnalyzing(false);
     }
   };
+
+  useEffect(() => {
+    const handleProviderEvent = (event) => {
+      const detail = event?.detail;
+      if (!detail?.provider) return;
+      if (detail.provider === "offline-pdf" || detail.provider === "offline-ocr") {
+        const modeLabel = detail.provider === "offline-ocr" ? "Windows OCR" : "PDF text extraction";
+        setOfflineNotice(
+          `Parsed offline using ${modeLabel} because online Gemini AI was unavailable. Please verify item names, quantities, batch numbers, and prices before saving.`
+        );
+      } else {
+        setOfflineNotice(null);
+      }
+    };
+    window.addEventListener("Mediblix:ai_provider", handleProviderEvent);
+    return () => window.removeEventListener("Mediblix:ai_provider", handleProviderEvent);
+  }, []);
 
   useEffect(() => {
     const loadProducts = async () => {
@@ -338,10 +360,12 @@ const AIImport = () => {
   };
 
   const handleAnalyze = async () => {
-    if (!file) return;
+    if (!file || parseInFlightRef.current || analyzing) return;
+    parseInFlightRef.current = true;
     setAnalyzing(true);
     setAnalysisStep(0);
     setError(null);
+    setOfflineNotice(null);
 
     const reader = new FileReader();
     reader.onload = async () => {
@@ -361,10 +385,12 @@ const AIImport = () => {
       } catch (err) {
         setError(err.response?.data?.message || err.message || "Failed to analyze document.");
       } finally {
+        parseInFlightRef.current = false;
         setAnalyzing(false);
       }
     };
     reader.onerror = () => {
+      parseInFlightRef.current = false;
       setError("Failed to read file.");
       setAnalyzing(false);
     };
@@ -372,7 +398,8 @@ const AIImport = () => {
   };
 
   const handleAddDocumentUpload = async (uploadedFile) => {
-    if (!uploadedFile) return;
+    if (!uploadedFile || parseInFlightRef.current || backgroundAnalyzing) return;
+    parseInFlightRef.current = true;
     setIsUploadModalOpen(false);
     setBackgroundAnalyzing(true);
     setMinimizedFileName(uploadedFile.name);
@@ -396,12 +423,18 @@ const AIImport = () => {
           showToast("Failed to parse document structure", "error");
         }
       } catch (err) {
-        showToast(err.message || "Failed to parse document", "error");
+        showToast(err.response?.data?.message || err.message || "Failed to parse document", "error");
       } finally {
+        parseInFlightRef.current = false;
         setBackgroundAnalyzing(false);
         setIsMinimized(false);
         setMinimizedFileName("");
       }
+    };
+    reader.onerror = () => {
+      parseInFlightRef.current = false;
+      setBackgroundAnalyzing(false);
+      showToast("Failed to read file.", "error");
     };
     reader.readAsDataURL(uploadedFile);
   };
@@ -619,9 +652,41 @@ const AIImport = () => {
         </div>
 
         {error && (
-          <div className="p-4 bg-red-50 border border-red-200 rounded-xl flex items-center gap-3 text-red-600">
-            <AlertCircle size={20} />
-            <span className="text-sm font-medium">{error}</span>
+          <div className="p-4 bg-red-50 border border-red-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-red-700">
+            <div className="flex items-center gap-3 min-w-0 flex-1">
+              <AlertCircle size={20} className="flex-shrink-0" />
+              <span className="text-sm font-medium">{error}</span>
+            </div>
+            {items.length === 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setOfflineNotice(null);
+                  handleAddField();
+                }}
+                className="px-3.5 py-2 bg-white border border-red-200 text-red-700 hover:bg-red-100 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5"
+              >
+                <Plus size={14} />
+                Enter Items Manually
+              </button>
+            )}
+          </div>
+        )}
+
+        {offlineNotice && items.length > 0 && (
+          <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-between gap-3 text-amber-800">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <AlertCircle size={18} className="flex-shrink-0 text-amber-600" />
+              <span className="text-xs font-medium">{offlineNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOfflineNotice(null)}
+              className="text-amber-600 hover:text-amber-900 cursor-pointer"
+            >
+              <X size={16} />
+            </button>
           </div>
         )}
 
@@ -901,7 +966,8 @@ const AIImport = () => {
             {file && activeScanTab !== 'voice' && (
               <button
                 onClick={handleAnalyze}
-                className="w-full py-4 bg-green-600 text-white rounded-2xl hover:opacity-95 transition-all font-semibold flex items-center justify-center gap-2 shadow-md cursor-pointer shadow-green-950/10"
+                disabled={analyzing}
+                className="w-full py-4 bg-green-600 text-white rounded-2xl hover:opacity-95 transition-all font-semibold flex items-center justify-center gap-2 shadow-md cursor-pointer shadow-green-950/10 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Sparkles size={20} />
                 Start AI Analysis

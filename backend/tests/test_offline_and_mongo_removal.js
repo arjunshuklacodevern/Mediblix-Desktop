@@ -14,6 +14,7 @@
 
 import path from "path";
 import fs from "fs";
+import os from "os";
 import { fileURLToPath } from "url";
 import http from "http";
 import express from "express";
@@ -34,7 +35,8 @@ process.env.ADMIN_PASSWORD = "OfflineMasterPassword2026!";
 delete process.env.MONGODB_URI;
 delete process.env.MONGO_URI;
 
-const testDbPath = path.join(__dirname, "test_offline_isolation.db");
+const testTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mediblix-offline-iso-"));
+const testDbPath = path.join(testTempDir, "test_offline_isolation.db");
 
 // Database cleanup helper
 function cleanDbFiles() {
@@ -46,8 +48,16 @@ function cleanDbFiles() {
       } catch (e) {}
     }
   }
+  const stagedCreds = path.join(testTempDir, "INITIAL_MANAGER_CREDENTIALS.bin");
+  if (fs.existsSync(stagedCreds)) {
+    try {
+      fs.unlinkSync(stagedCreds);
+    } catch (e) {}
+  }
+  try {
+    fs.rmSync(testTempDir, { recursive: true, force: true });
+  } catch (e) {}
 }
-cleanDbFiles();
 
 // 1. Initialize SQLite Database
 const { initDatabase, closeDatabase, getDatabase } = require("../../database/db.js");

@@ -79,6 +79,21 @@ const ALTERNATIVE_WORDS =
 const GUIDANCE_WORDS =
   /\b(how (do|can|to)|where (is|do|can|find)|navigate|open|go to|which page|screen|tab|dashboard|inventory|billing|order|orders|customer|customers|supplier|suppliers|import|settings|calendar|bill|bills)\b/i;
 
+// Clinical pharmacology, indications, safety, and drug interactions
+// Any message matching these must NEVER be short-circuited as a simple inventory query.
+const CLINICAL_PHARMACOLOGY_WORDS =
+  /\b(dose|dosage|side effects?|contraindications?|interactions?|indications?|used for|uses of|prescribed for|cure|treat(ment|s)?|safe (for|during|with)|pregnant|pregnancy|breastfeed(ing)?|lactat(ion|ing)|child(ren)?|pediatric|baby|infant|take with|before food|after food|how many times|adverse|reaction|safety)\b/i;
+
+// Specific operational inventory intents (must not match generic conversational words like "available" or "how many")
+const INVENTORY_LOOKUP_PATTERNS = [
+  /\b(stock|quantity|inventory|count|balance)\b.*\b(of|for|left|remaining|available)\b/i,
+  /\b(do (we|you) have|is there|are there|have (we|you) got)\b/i,
+  /\b(in stock|out of stock|zero stock|no stock|low stock|empty stock|reorder|shortage)\b/i,
+  /\b(expir(ing|y|ed)?|shelf life|batch number|batch no|batch)\b/i,
+  /\b(rack|shelf|shelf location|rack location|drawer|where is|where are|where kept|where.*kept)\b/i,
+  /\b(price|mrp|cost|rate)\b.*\b(of|for)\b/i,
+];
+
 function classifyIntentOffline(message) {
   const text = String(message || "");
   if (ALTERNATIVE_WORDS.test(text)) return "alternative_request";
@@ -87,11 +102,40 @@ function classifyIntentOffline(message) {
   return "general_chat";
 }
 
+/**
+ * Determine if a message is strictly an inventory or app-guidance query.
+ * Must NOT contain clinical symptoms, general medical queries, or drug interactions.
+ */
+function isInventoryOrGuidanceQuery(message) {
+  const text = String(message || "").trim();
+  if (!text) return false;
+
+  // 1. If any clinical symptoms or pharmacological questions are detected, it is NOT inventory-only
+  if (SYMPTOM_WORDS.test(text)) return false;
+  if (CLINICAL_PHARMACOLOGY_WORDS.test(text)) return false;
+  if (ALTERNATIVE_WORDS.test(text)) return false; // Alternatives require clinical equivalence/suitability
+
+  // 2. Pure app navigation guidance query
+  if (findOfflineGuide(text)) return true;
+
+  // 3. Operational inventory status queries (low stock, expiring, out of stock)
+  const isOperationalInventory =
+    /\b(low stock|out of stock|expir(ing|y|ed)?|shelf life|reorder threshold)\b/i.test(text);
+  if (isOperationalInventory) return true;
+
+  // 4. Specific inventory inquiry patterns (e.g. "Do we have Dolo 650", "Where is Azithromycin kept", "Stock of Paracetamol")
+  const matchesInventoryPattern = INVENTORY_LOOKUP_PATTERNS.some((pat) => pat.test(text));
+  if (matchesInventoryPattern) return true;
+
+  return false;
+}
+
 function extractMedicineNameOffline(message) {
   const text = String(message || "").replace(/\s+/g, " ").trim();
   const patterns = [
     /(?:alternative|substitute|instead of|in place of|replace|equivalent)\s*(?:for|of|to)?\s+(.+)/i,
-    /(?:need|want|looking for|do you have|is there|give me)\s+(.+)/i,
+    /(?:need|want|looking for|do (?:we|you) have|is there|give me)\s+(.+)/i,
+    /(?:where is|where are|rack for|shelf for|location of)\s+(.+)/i,
     /find\s+(?:an?\s+)?alternative\s+for\s+(.+)/i,
   ];
 
@@ -99,7 +143,7 @@ function extractMedicineNameOffline(message) {
     const match = text.match(pattern);
     if (match && match[1]) {
       return match[1]
-        .replace(/\b(available|in stock|please|now|medicine|tablet|tablets|capsule|syrup)\b/gi, " ")
+        .replace(/\b(available|in stock|please|now|medicine|tablet|tablets|capsule|syrup|kept|located|stored)\b/gi, " ")
         .replace(/[?.!]+$/, "")
         .replace(/\s+/g, " ")
         .trim();
@@ -114,7 +158,7 @@ function extractMedicineNameOffline(message) {
 // ─────────────────────────────────────────────────
 const APP_GUIDE_FALLBACKS = [
   {
-    match: /\b(import|scan|ai import|invoice upload)\b/i,
+    match: /\b(import|scan|ai import|invoice upload|upload invoice|import invoice)\b/i,
     message:
       "Use AI Import to read a supplier invoice and bulk-add products. Extracted rows are shown for review before anything is saved.",
     steps: [
@@ -127,7 +171,7 @@ const APP_GUIDE_FALLBACKS = [
     pageTitle: "AI Import",
   },
   {
-    match: /\b(bill|billing|sale|sell|invoice|customer bill)\b/i,
+    match: /\b(bill|billing|sale|sell|customer bill|create a? bill)\b/i,
     message:
       "Billing is where you build a customer bill, add products to the cart and complete the sale.",
     steps: [
@@ -405,7 +449,8 @@ function buildLocalContext(message, orgId) {
     const isExpiringQuery = /\b(expir(ing|y|ed)?|shelf life)\b/i.test(cleanMsg);
     const isOutOfStockQuery = /\b(out of stock|zero stock|unavailable|no stock|empty stock)\b/i.test(cleanMsg);
     const isLowStockQuery = /\b(low stock|low inventory|running low|reorder|shortage)\b/i.test(cleanMsg);
-    const isAvailableQuery = /\b(available|in stock|all products|current inventory|what products|which products|list products|show products)\b/i.test(cleanMsg);
+    const isAvailableQuery = /\b(all products|current inventory|what products|which products|list products|show products)\b/i.test(cleanMsg) ||
+      (/\b(available|in stock)\b/i.test(cleanMsg) && !extractMedicineNameOffline(cleanMsg));
 
     if (isExpiringQuery) {
       const rows = db.prepare(`
@@ -706,7 +751,89 @@ const handleChat = async (req, res) => {
     // 2. Build Authoritative Local SQLite Inventory Snapshot (Strictly ZERO PII)
     const localContext = buildLocalContext(message, orgId);
 
-    // 3. Attempt Cloud Hybrid AI Request via HTTPS to AWS Backend
+    // 3. Local-First Inventory & App Guidance Short-Circuit (Instant SQLite, Zero Cloud/Gemini Calls)
+    if (isInventoryOrGuidanceQuery(message)) {
+      // 3a. Inventory lookup with matched items in local SQLite (Priority 1)
+      if (localContext && localContext.queriedItems && localContext.queriedItems.length > 0) {
+        res.setHeader("X-Mediblix-AI-Provider", "local-db");
+        res.setHeader("X-Mediblix-AI-Model", "none");
+        res.setHeader("X-Mediblix-AI-Fallback", "none");
+        const localAnswer = handleOfflineDeterministicChat({
+          message,
+          orgId,
+          localContext,
+        });
+        // Provide clean prompt header without offline banner
+        const cleanMessage = (localAnswer.message || "").replace(/^\[Offline Mode\]\s*/i, "");
+        return res.json({
+          ...localAnswer,
+          message: cleanMessage,
+          provider: "local-db",
+          offline: false,
+          generalAdvice:
+            "Authoritative live inventory record from local SQLite database. Dispensing pharmacist must verify physical stock, batch, and expiry.",
+        });
+      }
+
+      // 3b. App Guidance (Navigation & How-To) - only if no specific product was matched
+      const guide = findOfflineGuide(message);
+      if (guide) {
+        res.setHeader("X-Mediblix-AI-Provider", "local-db");
+        res.setHeader("X-Mediblix-AI-Model", "none");
+        res.setHeader("X-Mediblix-AI-Fallback", "none");
+        return res.json({
+          type: "app_guidance",
+          message: guide.message,
+          steps: guide.steps,
+          navigateTo: guide.navigateTo,
+          pageTitle: guide.pageTitle,
+          provider: "local-db",
+          offline: false,
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      // 3c. Reliable Inventory lookup where medicine was NOT found in local inventory
+      const extractedMed = extractMedicineNameOffline(message);
+      if (extractedMed && extractedMed.length >= 2) {
+        res.setHeader("X-Mediblix-AI-Provider", "local-db");
+        res.setHeader("X-Mediblix-AI-Model", "none");
+        res.setHeader("X-Mediblix-AI-Fallback", "none");
+        return res.json({
+          type: "medicine_suggestion",
+          condition: "Product Search",
+          severity: "mild",
+          doctorConsultRequired: false,
+          message: `Product Not Found: "${extractedMed}" was not found in your local pharmacy inventory records.`,
+          medicines: [
+            {
+              genericName: extractedMed,
+              commonBrandNames: [extractedMed],
+              category: "Uncategorized",
+              dosageGuideline: "Verify packaging or medical prescription",
+              precaution: "Not available in local stock",
+              inventory: {
+                available: false,
+                matchedProduct: null,
+                productId: null,
+                currentStock: 0,
+                stockStatus: "Not in Inventory",
+                pricePerUnit: null,
+                expiryDate: null,
+              },
+            },
+          ],
+          alternatives: [],
+          generalAdvice:
+            "The requested item is not listed in your pharmacy inventory. Check your Inventory page to add new products or create a purchase order to restock.",
+          provider: "local-db",
+          offline: false,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    }
+
+    // 4. Attempt Cloud Hybrid AI Request via HTTPS to AWS Backend (for Symptoms, Pharmacology, Drug Interactions, General Chat)
     const cloudResult = await cloudAIService.sendHybridChat({
       message,
       conversationHistory: Array.isArray(conversationHistory)

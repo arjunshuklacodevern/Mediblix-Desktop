@@ -34,6 +34,7 @@ function mapRow(row) {
     passwordHistory: JSON.parse(row.password_history || '[]'),
     role: row.role,
     isAdmin: Boolean(row.is_admin),
+    mustChangePassword: Boolean(row.must_change_password),
     organization: row.organization_id ? organizationRepository.findById(row.organization_id) : null,
     organizationId: row.organization_id,
     sessionVersion: row.session_version,
@@ -213,6 +214,7 @@ const userRepository = {
         password_history = ?,
         active_session_key = NULL,
         session_version = ?,
+        must_change_password = 0,
         device_access_logs = ?,
         updated_at = ?
       WHERE _id = ? OR id = ?
@@ -234,6 +236,10 @@ const userRepository = {
       previousPasswordRecoverable: false,
       passwordHistory: history,
     };
+  },
+
+  changePassword(userIdOrIdStr, newPassword, logEntry) {
+    return this.updatePassword(userIdOrIdStr, newPassword, logEntry);
   },
 
   resetDeviceSessionsForOrg(orgId, logEntry) {

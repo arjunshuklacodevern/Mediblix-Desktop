@@ -490,12 +490,19 @@ async function run() {
       response: { status: 500, body: { error: { code: 500, message: "internal" } } },
     });
     try {
-      const res = await api("POST", "/api/ai/parse-invoice", {
+      const invoiceRes = await api("POST", "/api/ai/parse-invoice", {
         fileData: digitalPdf.toString("base64"),
         mimeType: "application/pdf",
       });
-      assert(res.status === 503, "Gemini 5xx with no local provider returns 503");
-      assert(/Gemini/i.test(res.json.message || ""), "error explains that Gemini failed");
+      assert(invoiceRes.status === 200 && Array.isArray(invoiceRes.json), "Gemini 5xx falls back to offline invoice parser (200)");
+      assert(invoiceRes.headers["x-mediblix-ai-provider"] === "offline-pdf", "offline fallback provider header set on 5xx");
+
+      const billRes = await api("POST", "/api/ai/parse-bill", {
+        fileData: digitalPdf.toString("base64"),
+        mimeType: "application/pdf",
+      });
+      assert(billRes.status === 503, "Gemini 5xx with no local provider returns 503 on parse-bill");
+      assert(/Gemini/i.test(billRes.json.message || ""), "error explains that Gemini failed");
     } finally {
       restore();
     }
@@ -518,19 +525,25 @@ async function run() {
   }
 
   {
-    // Gemini hangs → provider timeout, no fabricated result.
+    // Gemini hangs → provider timeout, falls back offline for invoice and returns 503 for bill.
     const restore = await withGeminiStub({
       response: () => new Promise((resolve) => setTimeout(() => resolve({ status: 200, body: geminiOk([]).body }), 5000)),
     });
     try {
       const started = Date.now();
-      const res = await api("POST", "/api/ai/parse-invoice", {
+      const invoiceRes = await api("POST", "/api/ai/parse-invoice", {
         fileData: digitalPdf.toString("base64"),
         mimeType: "application/pdf",
       });
       const elapsed = Date.now() - started;
-      assert(res.status === 503, "Gemini timeout is reported as unavailable");
+      assert(invoiceRes.status === 200 && invoiceRes.headers["x-mediblix-ai-provider"] === "offline-pdf", "Gemini timeout falls back to offline invoice parser");
       assert(elapsed < 4000, `timeout honoured (${elapsed}ms)`);
+
+      const billRes = await api("POST", "/api/ai/parse-bill", {
+        fileData: digitalPdf.toString("base64"),
+        mimeType: "application/pdf",
+      });
+      assert(billRes.status === 503, "Gemini timeout is reported as unavailable on parse-bill");
     } finally {
       restore();
     }
