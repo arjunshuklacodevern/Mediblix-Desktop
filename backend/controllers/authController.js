@@ -127,6 +127,7 @@ const authUser = asyncHandler(async (req, res) => {
     email: user.email,
     role: user.role || (user.isAdmin ? "superadmin" : "staff"),
     isAdmin: user.isAdmin,
+    mustChangePassword: Boolean(user.mustChangePassword),
     organization: user.organization || null,
     token: generateToken(user._id, user.sessionVersion || 1),
     sessionKey,
@@ -168,4 +169,70 @@ const getMe = asyncHandler(async (req, res) => {
   res.json(safeUser);
 });
 
-export { authUser, logoutUser, getMe };
+const changeInitialPassword = asyncHandler(async (req, res) => {
+  const { currentPassword, newPassword } = req.body;
+
+  if (!currentPassword || typeof currentPassword !== "string") {
+    return res.status(400).json({
+      message: "Current password is required.",
+    });
+  }
+
+  if (
+    !newPassword ||
+    typeof newPassword !== "string" ||
+    newPassword.length < 8 ||
+    !/^(?=.*[a-zA-Z])(?=.*\d)/.test(newPassword)
+  ) {
+    return res.status(400).json({
+      message: "New password must be at least 8 characters long and contain both letters and numbers.",
+    });
+  }
+
+  const user = userRepository.findById(req.user._id);
+  if (!user) {
+    return res.status(404).json({ message: "User not found" });
+  }
+
+  if (!userRepository.matchPassword(currentPassword, user.password)) {
+    return res.status(401).json({ message: "Incorrect current password." });
+  }
+
+  if (userRepository.matchPassword(newPassword, user.password)) {
+    return res.status(400).json({
+      message: "New password must be different from the current temporary password.",
+    });
+  }
+
+  const rawUa = req.headers["user-agent"] || "";
+  const clientIp =
+    req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
+    req.socket?.remoteAddress ||
+    req.ip ||
+    "Unknown IP";
+  const deviceName = parseDeviceName(rawUa);
+
+  const logEntry = {
+    attemptedAt: new Date().toISOString(),
+    ip: clientIp,
+    userAgent: rawUa,
+    deviceName,
+    status: "Initial_Password_Changed",
+    details: "First-run initial password was successfully updated",
+  };
+
+  const result = userRepository.changePassword(user._id, newPassword, logEntry);
+  const updatedUser = result.user;
+
+  res.json({
+    message: "Password changed successfully.",
+    _id: updatedUser._id,
+    name: updatedUser.name,
+    email: updatedUser.email,
+    role: updatedUser.role,
+    mustChangePassword: Boolean(updatedUser.mustChangePassword),
+    token: generateToken(updatedUser._id, updatedUser.sessionVersion || 1),
+  });
+});
+
+export { authUser, logoutUser, getMe, changeInitialPassword };

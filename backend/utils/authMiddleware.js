@@ -1,6 +1,19 @@
 import jwt from "jsonwebtoken";
 import asyncHandler from "express-async-handler";
+import { createRequire } from "module";
 import repositories from "../../database/repositories/index.js";
+
+const require = createRequire(import.meta.url);
+const { getOrCreateJwtSecret } = require("../../database/paths.js");
+
+const getJwtSecret = () => {
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 32) {
+    return process.env.JWT_SECRET.trim();
+  }
+  const secret = getOrCreateJwtSecret();
+  process.env.JWT_SECRET = secret;
+  return secret;
+};
 
 const { userRepository } = repositories;
 
@@ -13,7 +26,7 @@ const protect = asyncHandler(async (req, res, next) => {
   ) {
     try {
       token = req.headers.authorization.split(" ")[1];
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
+      const decoded = jwt.verify(token, getJwtSecret());
       const user = userRepository.findById(decoded.id);
 
       if (!user) {
@@ -72,6 +85,32 @@ const protect = asyncHandler(async (req, res, next) => {
       // Safe user object without password hash
       const { password, ...safeUser } = user;
       req.user = safeUser;
+
+      // Mandatory initial password change gate:
+      // Block all operational and AI endpoints until initial password is changed.
+      // Strictly exempts exact /api/users endpoints with their designated HTTP methods:
+      //   - POST /api/users/change-initial-password
+      //   - POST /api/users/logout
+      //   - GET  /api/users/me
+      if (user.mustChangePassword) {
+        const method = (req.method || "").toUpperCase();
+        // Resolve full normalized route path without query strings or trailing slashes
+        const basePath = req.baseUrl || "";
+        const subPath = req.path || "";
+        const fullPath = (basePath ? `${basePath}${subPath}` : (req.originalUrl || req.url || "").split("?")[0]).replace(/\/+$/, "");
+
+        const isExempt =
+          (method === "POST" && fullPath === "/api/users/change-initial-password") ||
+          (method === "POST" && fullPath === "/api/users/logout") ||
+          (method === "GET" && fullPath === "/api/users/me");
+
+        if (!isExempt) {
+          return res.status(403).json({
+            message: "Mandatory password change required before accessing pharmacy operations.",
+            mustChangePassword: true,
+          });
+        }
+      }
 
       next();
     } catch (error) {
