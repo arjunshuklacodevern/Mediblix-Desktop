@@ -5,7 +5,8 @@ import { getTenantContext } from "../utils/tenantHelper.js";
 const { saleRepository, organizationRepository } = repositories;
 
 const createSale = async (req, res) => {
-  const { customerId, items, paymentMethod, invoiceNumber } = req.body;
+  const { customerId, customer, items, paymentMethod, invoiceNumber } = req.body;
+  const targetCustomerId = customerId || customer;
 
   try {
     const orgId = await getTenantContext(req);
@@ -16,7 +17,7 @@ const createSale = async (req, res) => {
 
     const sale = saleRepository.createSale({
       orgId,
-      customerId,
+      customerId: targetCustomerId,
       items,
       paymentMethod,
       invoiceNumber,
@@ -163,7 +164,7 @@ const generateInvoice = async (req, res) => {
 };
 
 const processReturn = async (req, res) => {
-  const { itemId, returnQuantity } = req.body;
+  const { itemId, returnQuantity, items, refundMethod, reason } = req.body;
 
   try {
     const orgId = await getTenantContext(req);
@@ -171,6 +172,9 @@ const processReturn = async (req, res) => {
       saleId: req.params.id,
       itemId,
       returnQuantity,
+      items,
+      refundMethod,
+      reason,
       orgId,
     });
 
@@ -180,4 +184,23 @@ const processReturn = async (req, res) => {
   }
 };
 
-export { createSale, getSales, generateInvoice, processReturn };
+const modifyInvoice = async (req, res) => {
+  const { paymentMethod, items, reason } = req.body;
+
+  try {
+    const orgId = await getTenantContext(req);
+    const updatedSale = saleRepository.modifyInvoice({
+      saleId: req.params.id,
+      paymentMethod,
+      items,
+      reason,
+      orgId,
+    });
+
+    res.json(updatedSale);
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ message: error.message });
+  }
+};
+
+export { createSale, getSales, generateInvoice, processReturn, modifyInvoice };
