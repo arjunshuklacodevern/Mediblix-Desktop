@@ -37,23 +37,30 @@ try {
 }
 
 const { CURRENT_SCHEMA_VERSION, MIGRATIONS } = require('./schema');
+const { getManagerCredentialsPath, protectAndStoreCredentials, readProtectedCredentials } = require('./credentials');
+
+// True only when THIS process provisioned the initial manager. The Electron
+// first-run notice keys off this, so an ordinary launch never replays it.
+let provisionedManagerThisLaunch = false;
+
+function wasSuperadminProvisionedThisLaunch() {
+  return provisionedManagerThisLaunch;
+}
+
+function wasManagerProvisionedThisLaunch() {
+  return provisionedManagerThisLaunch;
+}
+const { getCanonicalDbPath, ensureDbDirExists, getCanonicalDbDir, getInitialCredentialsPath } = require('./paths');
 
 let dbInstance = null;
 
 /**
- * Resolves default database file path in %APPDATA%/Mediblix/mediblix.db
+ * Resolves canonical database file path in %APPDATA%/Mediblix/mediblix.db
  */
 function getDefaultDbPath() {
-  const appData = process.env.APPDATA || (
-    process.platform === 'darwin'
-      ? path.join(process.env.HOME || '', 'Library/Application Support')
-      : path.join(process.env.HOME || '', '.config')
-  );
-  const mediblixDir = path.join(appData, 'Mediblix');
-  if (!fs.existsSync(mediblixDir)) {
-    fs.mkdirSync(mediblixDir, { recursive: true });
-  }
-  return path.join(mediblixDir, 'mediblix.db');
+  const dbPath = getCanonicalDbPath();
+  ensureDbDirExists(dbPath);
+  return dbPath;
 }
 
 /**
@@ -64,30 +71,77 @@ function generateId() {
 }
 
 /**
- * Run migrations up to CURRENT_SCHEMA_VERSION
+ * Sleep synchronously for a given number of milliseconds without CPU consumption using Atomics.wait
  */
-function applyMigrations(db) {
-  // Ensure schema_migrations exists
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      version INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      applied_at TEXT DEFAULT (datetime('now'))
-    );
-  `);
+function sleepSync(ms) {
+  const sab = new SharedArrayBuffer(4);
+  const int32 = new Int32Array(sab);
+  Atomics.wait(int32, 0, 0, ms);
+}
 
-  const appliedRows = db.prepare('SELECT version FROM schema_migrations ORDER BY version ASC').all();
-  const appliedVersions = new Set(appliedRows.map(r => r.version));
+/**
+ * Run migrations up to CURRENT_SCHEMA_VERSION with concurrency safety (exclusive BEGIN IMMEDIATE)
+ */
+function applyMigrations(db, customMigrations = null) {
+  // Concurrency-safe migration execution with exclusive lock
+  // With busy_timeout (default 5000ms), each BEGIN IMMEDIATE attempts up to 5s.
+  // We allow 2 retries with a 100ms pause, yielding a bounded maximum wait of ~10.2 seconds.
+  const maxAttempts = 2;
+  let acquired = false;
 
-  for (const migration of MIGRATIONS) {
-    if (!appliedVersions.has(migration.version)) {
-      console.log(`[DB] Applying migration ${migration.version}: ${migration.name}`);
-      const runMigration = db.transaction(() => {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      db.exec('BEGIN IMMEDIATE;');
+      acquired = true;
+      break;
+    } catch (err) {
+      const isLocked = err.code === 'SQLITE_BUSY' ||
+                       (err.message && (err.message.includes('busy') || err.message.includes('locked')));
+      if (isLocked) {
+        if (attempt === maxAttempts) {
+          throw new Error(`[DB] Migration lock acquisition timed out after ${maxAttempts} attempts: ${err.message}`);
+        }
+        sleepSync(100);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  if (!acquired) {
+    throw new Error('[DB] Failed to acquire immediate migration lock.');
+  }
+
+  try {
+    // Ensure schema_migrations exists inside the exclusive write transaction
+    // This guarantees atomic bootstrap on fresh databases without uncoordinated DDL races.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT DEFAULT (datetime('now'))
+      );
+    `);
+
+    // Re-check applied versions inside exclusive transaction lock
+    const appliedRows = db.prepare('SELECT version FROM schema_migrations ORDER BY version ASC').all();
+    const appliedVersions = new Set(appliedRows.map(r => r.version));
+    const migrationsToRun = customMigrations || MIGRATIONS;
+
+    for (const migration of migrationsToRun) {
+      if (!appliedVersions.has(migration.version)) {
+        console.log(`[DB] Applying migration ${migration.version}: ${migration.name}`);
         db.exec(migration.up);
         db.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(migration.version, migration.name);
-      });
-      runMigration();
+      }
     }
+    db.exec('COMMIT;');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch (_) {}
+    console.error('[DB] Migration failed, transaction rolled back:', err.message);
+    throw err;
   }
 }
 
@@ -95,6 +149,34 @@ function applyMigrations(db) {
  * Seed master pharmacy organization and superadmin user if empty
  */
 function seedDefaults(db) {
+  // Acquire immediate transaction lock for seeding to guarantee concurrency safety
+  const maxAttempts = 2;
+  let acquired = false;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      db.exec('BEGIN IMMEDIATE;');
+      acquired = true;
+      break;
+    } catch (err) {
+      const isLocked = err.code === 'SQLITE_BUSY' ||
+                       (err.message && (err.message.includes('busy') || err.message.includes('locked')));
+      if (isLocked) {
+        if (attempt === maxAttempts) {
+          throw new Error(`[DB] Seeding lock acquisition timed out after ${maxAttempts} attempts: ${err.message}`);
+        }
+        sleepSync(100);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  if (!acquired) {
+    throw new Error('[DB] Failed to acquire immediate lock for seeding.');
+  }
+
+  try {
   // 1. Seed Default Organization
   let defaultOrg = db.prepare('SELECT * FROM organizations WHERE code = ?').get('DEFAULT');
   if (!defaultOrg) {
@@ -119,30 +201,154 @@ function seedDefaults(db) {
     console.log('[DB] Seeded master organization:', defaultOrg.name);
   }
 
-  // 2. Seed Default Super Admin User (using environment variables, no hardcoded secrets)
-  const adminEmail = (process.env.ADMIN_EMAIL || 'admin@mediblix.local').toLowerCase().trim();
-  const adminPassword = process.env.ADMIN_PASSWORD || crypto.randomBytes(16).toString('hex');
+  // 2. Provision Initial Pharmacy Manager with attempt-correlated recovery
+  const managerEmail = (process.env.MANAGER_EMAIL || process.env.ADMIN_EMAIL || 'manager@mediblix.local').toLowerCase().trim();
+  const activeDbPath = typeof db.name === 'string' ? db.name : '';
+  const credDir = (activeDbPath && activeDbPath !== ':memory:') ? path.dirname(activeDbPath) : getCanonicalDbDir();
+  const credFilePath = getManagerCredentialsPath(credDir);
 
-  let superadmin = db.prepare('SELECT * FROM users WHERE email = ?').get(adminEmail);
-  if (!superadmin) {
-    const salt = bcrypt.genSaltSync(10);
-    const hash = bcrypt.hashSync(adminPassword, salt);
-    const userId = generateId();
+  // Check current provisioning state from app_metadata
+  const statusMeta = db.prepare('SELECT value FROM app_metadata WHERE key = ?').get('provisioning_status');
+  const attemptMeta = db.prepare('SELECT value FROM app_metadata WHERE key = ?').get('provisioning_attempt_id');
+  const isCompleted = statusMeta && statusMeta.value === 'completed';
 
-    db.prepare(`
-      INSERT INTO users (
-        _id, organization_id, name, email, password, role, is_admin
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      userId,
-      defaultOrg.id,
-      'Super Admin',
-      adminEmail,
-      hash,
-      'superadmin',
-      1
-    );
-    console.log('[DB] Seeded initial superadmin:', adminEmail);
+  if (!isCompleted) {
+    // Detect all existing administrative accounts (independently checking is_admin = 1)
+    const existingAdmins = db.prepare(`
+      SELECT * FROM users
+      WHERE role IN ('org_admin', 'superadmin') OR is_admin = 1 OR email = ?
+    `).all(managerEmail);
+
+    // If multiple administrative accounts exist, fail safely instead of arbitrarily picking one
+    if (existingAdmins.length > 1) {
+      throw new Error(
+        `[DB] FATAL: Multiple administrative accounts detected (${existingAdmins.length}). ` +
+        `Mediblix Desktop requires an unambiguous single-manager topology. ` +
+        `Halting startup to prevent ambiguous state or unauthorized access.`
+      );
+    }
+
+    const existingManager = existingAdmins.length === 1 ? existingAdmins[0] : null;
+
+    if (existingManager) {
+      // Incomplete provisioning state with an existing manager/administrative account.
+      // Must verify cryptographic proof matching the committed provisioning attempt ID.
+      // Ambiguous states or accounts without matching proof must fail closed.
+      let fileVerified = false;
+      const committedAttemptId = attemptMeta ? attemptMeta.value : null;
+
+      if (committedAttemptId && fs.existsSync(credFilePath)) {
+        try {
+          const pkg = readProtectedCredentials(credFilePath);
+          if (
+            pkg &&
+            pkg.attemptId === committedAttemptId &&
+            pkg.email === existingManager.email &&
+            bcrypt.compareSync(pkg.password, existingManager.password)
+          ) {
+            fileVerified = true;
+          }
+        } catch (_) {}
+      }
+
+      if (fileVerified) {
+        // Recovery proof verified: mark provisioning completed
+        db.prepare(`
+          INSERT INTO app_metadata (key, value, updated_at) VALUES ('provisioning_status', 'completed', datetime('now'))
+          ON CONFLICT(key) DO UPDATE SET value = 'completed', updated_at = datetime('now')
+        `).run();
+        console.log('[DB] Recovered incomplete provisioning: Staged credential proof (attemptId, email, bcrypt hash) verified.');
+      } else {
+        // FAIL CLOSED: Never silently complete, overwrite, or mutate an existing administrative account
+        // without matching cryptographic proof.
+        throw new Error(
+          '[DB] FATAL: Existing administrative account detected in an uncompleted provisioning state without matching cryptographic proof. Ambiguous state must fail closed to prevent unauthorized access or account corruption.'
+        );
+      }
+    } else {
+      // No manager exists in DB. Check if a valid staged credential file already exists on disk.
+      // Never blindly overwrite a potentially valid staged credential.
+      let attemptId;
+      let rawPassword;
+      let passwordHash;
+
+      if (fs.existsSync(credFilePath)) {
+        try {
+          const pkg = readProtectedCredentials(credFilePath);
+          if (
+            pkg &&
+            typeof pkg.attemptId === 'string' &&
+            pkg.attemptId.length > 0 &&
+            pkg.email === managerEmail &&
+            typeof pkg.password === 'string' &&
+            typeof pkg.passwordHash === 'string' &&
+            bcrypt.compareSync(pkg.password, pkg.passwordHash)
+          ) {
+            console.log('[DB] Valid pre-staged protected credential file found; reusing staged credentials for account creation.');
+            attemptId = pkg.attemptId;
+            rawPassword = pkg.password;
+            passwordHash = pkg.passwordHash;
+          }
+        } catch (err) {
+          console.warn('[DB] Existing credential file could not be parsed/decrypted:', err.message);
+        }
+      }
+
+      if (!passwordHash) {
+        attemptId = crypto.randomUUID();
+        rawPassword = crypto.randomBytes(12).toString('base64url'); // 16 characters URL-safe high-entropy
+        const salt = bcrypt.genSaltSync(10);
+        passwordHash = bcrypt.hashSync(rawPassword, salt);
+
+        // Stage and protect credential file FIRST before committing to SQLite
+        const credentialPackage = {
+          attemptId,
+          email: managerEmail,
+          password: rawPassword,
+          passwordHash,
+          createdAt: new Date().toISOString()
+        };
+
+        try {
+          protectAndStoreCredentials(JSON.stringify(credentialPackage), credFilePath);
+        } catch (fileErr) {
+          throw new Error(`[DB] Failed to stage protected initial credentials file: ${fileErr.message}`);
+        }
+      }
+
+      const userId = generateId();
+
+      // Atomic commit: Insert manager with must_change_password = 1, record attemptId, and mark completed
+      const runProvisionTx = db.transaction(() => {
+        db.prepare(`
+          INSERT INTO users (
+            _id, organization_id, name, email, password, role, is_admin, must_change_password
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+        `).run(
+          userId,
+          defaultOrg.id,
+          'Pharmacy Manager',
+          managerEmail,
+          passwordHash,
+          'org_admin',
+          1
+        );
+
+        db.prepare(`
+          INSERT INTO app_metadata (key, value, updated_at) VALUES ('provisioning_status', 'completed', datetime('now'))
+          ON CONFLICT(key) DO UPDATE SET value = 'completed', updated_at = datetime('now')
+        `).run();
+
+        db.prepare(`
+          INSERT INTO app_metadata (key, value, updated_at) VALUES ('provisioning_attempt_id', ?, datetime('now'))
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+        `).run(attemptId);
+      });
+
+      runProvisionTx();
+      provisionedManagerThisLaunch = true;
+      console.log('[DB] Successfully provisioned initial Pharmacy Manager:', managerEmail);
+    }
   }
 
   // 3. Seed Default Suppliers if none exist
@@ -208,6 +414,14 @@ function seedDefaults(db) {
     insertItem.run(poResult.lastInsertRowid, 'Limcee 500', 'PHR-LIMC500', 300, 42);
     console.log('[DB] Seeded sample purchase order.');
   }
+
+  db.exec('COMMIT;');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch (_) {}
+    throw err;
+  }
 }
 
 /**
@@ -215,11 +429,17 @@ function seedDefaults(db) {
  * @param {string} [customPath] - Optional custom path (e.g. for testing)
  */
 function initDatabase(customPath) {
+  // Fail-safe: Electron main process must never directly instantiate better-sqlite3 native bindings
+  if (typeof process !== 'undefined' && process.type === 'browser') {
+    throw new Error('[DB] Direct SQLite access is not supported in Electron main process. Access via local backend API.');
+  }
+
   if (dbInstance && (!customPath || dbInstance.name === customPath)) {
     return dbInstance;
   }
 
-  const targetPath = customPath || process.env.SQLITE_DB_PATH || getDefaultDbPath();
+  // Resolves custom path, or canonical path (which supports MEDIBLIX_DB_PATH / SQLITE_DB_PATH override)
+  const targetPath = customPath || getDefaultDbPath();
   const isMemory = targetPath === ':memory:';
 
   if (!isMemory) {
@@ -230,20 +450,22 @@ function initDatabase(customPath) {
   }
 
   console.log(`[DB] Opening SQLite database: ${targetPath}`);
-  const db = new Database(targetPath);
+  const db = new Database(targetPath, { timeout: 5000 });
 
   // Performance and integrity PRAGMAs
+  db.pragma('busy_timeout = 5000');
   db.pragma('foreign_keys = ON');
   if (!isMemory) {
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
   }
-  db.pragma('busy_timeout = 5000');
 
   // Run migrations
   applyMigrations(db);
 
-  // Seed baseline records if needed
+  // Seed baseline records if needed. The provisioning flag describes this
+  // initialisation only, so it is reset before seeding runs.
+  provisionedSuperadminThisLaunch = false;
   seedDefaults(db);
 
   dbInstance = db;
@@ -292,6 +514,11 @@ module.exports = {
   runInTransaction,
   generateId,
   seedDefaults,
+  wasSuperadminProvisionedThisLaunch,
+  wasManagerProvisionedThisLaunch,
   getDefaultDbPath,
+  getCanonicalDbPath,
+  getCanonicalDbDir,
+  applyMigrations,
   CURRENT_SCHEMA_VERSION
 };

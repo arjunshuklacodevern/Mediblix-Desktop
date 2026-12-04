@@ -1,5 +1,7 @@
+import React from 'react';
 import { HashRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { DeviceProvider } from './context/DeviceContext';
+import { ThemeProvider } from './context/ThemeContext';
 import AuthState, { useAuth } from './context/AuthStates';
 import MainLayout from './layout/MainLayout';
 import LandingPage from './pages/LandingPage';
@@ -22,48 +24,60 @@ const ProtectedRoute = ({ children }) => {
   const { user, loading } = useAuth();
   
   if (loading) return <div>Loading...</div>;
-  if (!user) return <Navigate to="/login" />;
+  if (!user) return <Navigate to="/login" replace />;
   
   return children;
 };
 
+const PublicLoginRoute = () => {
+  const { user, loading } = useAuth();
+
+  if (loading) return <div>Loading...</div>;
+  if (user) return <Navigate to="/" replace />;
+
+  return <LoginPage />;
+};
+
 function App() {
   return (
-    <DeviceProvider>
-      <HashRouter>
-        <AuthState>
-          <Routes>
-            <Route path="/login" element={<LoginPage />} />
-            <Route
-              path="/*"
-              element={
-                <ProtectedRoute>
-                  <MainLayout>
-                    <Routes>
-                      <Route path="/" element={<LandingPage />} />
-                      <Route path="/stock" element={<StockManager />} />
-                      <Route path="/dashboard" element={<Dashboard />} />
-                      <Route path="/audits" element={<Audits />} />
-                      <Route path="/calendar" element={<Navigate to="/audits?tab=activity-calendar" replace />} />
-                      <Route path="/inventory" element={<Inventory />} />
-                      <Route path="/orders" element={<Orders />} />
-                      <Route path="/customers" element={<Customers />} />
-                      <Route path="/settings" element={<Settings />} />
-                      <Route path="/billing" element={<Billing />} />
-                      <Route path="/product/:id" element={<ProductDetails />} />
-                      <Route path="/order-detail/:id" element={<OrderDetails />} />
-                      <Route path="/customer/:id" element={<CustomerDetails />} />
-                      <Route path="/ai-import" element={<AIImport />} />
-                      <Route path="/suppliers" element={<Suppliers />} />
-                    </Routes>
-                  </MainLayout>
-                </ProtectedRoute>
-              }
-            />
-          </Routes>
-        </AuthState>
-      </HashRouter>
-    </DeviceProvider>
+    <ThemeProvider>
+      <DeviceProvider>
+        <HashRouter>
+          <AuthState>
+            <Routes>
+              <Route path="/login" element={<PublicLoginRoute />} />
+              <Route path="/activate" element={<Navigate to="/login" replace />} />
+              <Route
+                path="/*"
+                element={
+                  <ProtectedRoute>
+                    <MainLayout>
+                      <Routes>
+                        <Route path="/" element={<LandingPage />} />
+                        <Route path="/stock" element={<StockManager />} />
+                        <Route path="/dashboard" element={<Dashboard />} />
+                        <Route path="/audits" element={<Audits />} />
+                        <Route path="/calendar" element={<Navigate to="/audits?tab=activity-calendar" replace />} />
+                        <Route path="/inventory" element={<Inventory />} />
+                        <Route path="/orders" element={<Orders />} />
+                        <Route path="/customers" element={<Customers />} />
+                        <Route path="/settings" element={<Settings />} />
+                        <Route path="/billing" element={<Billing />} />
+                        <Route path="/product/:id" element={<ProductDetails />} />
+                        <Route path="/order-detail/:id" element={<OrderDetails />} />
+                        <Route path="/customer/:id" element={<CustomerDetails />} />
+                        <Route path="/ai-import" element={<AIImport />} />
+                        <Route path="/suppliers" element={<Suppliers />} />
+                      </Routes>
+                    </MainLayout>
+                  </ProtectedRoute>
+                }
+              />
+            </Routes>
+          </AuthState>
+        </HashRouter>
+      </DeviceProvider>
+    </ThemeProvider>
   );
 }
 

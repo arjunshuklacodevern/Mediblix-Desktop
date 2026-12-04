@@ -29,3 +29,14 @@ Thumbs.db
 
 # Electron
 *.asar
+build/bin/
+# SQLite temporary files
+*.db-shm
+*.db-wal
+
+# Test credentials
+**/INITIAL_MANAGER_CREDENTIALS.bin
+
+# Local diagnostic files
+/diff-check.txt
+/tatus --short

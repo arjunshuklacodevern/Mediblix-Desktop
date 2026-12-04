@@ -1,11 +1,13 @@
-import { useState } from 'react';
-import { Settings as SettingsIcon, User, Bell, Shield, Palette, Globe, CreditCard, HelpCircle, LogOut, ChevronRight, Moon, Sun, Check, Mail, Smartphone } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { Settings as SettingsIcon, User, Bell, Shield, Palette, Globe, CreditCard, HelpCircle, LogOut, ChevronRight, Moon, Sun, Check, Mail, Smartphone, CloudOff, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthStates';
+import { useTheme } from '../context/ThemeContext';
 
 const Settings = () => {
   const { logout } = useAuth();
+  const { isDark, setTheme } = useTheme();
   const [activeSection, setActiveSection] = useState('profile');
-  const [darkMode, setDarkMode] = useState(false);
+  const [deviceStatus, setDeviceStatus] = useState(null);
   const [notifications, setNotifications] = useState({
     email: true,
     push: true,
@@ -13,6 +15,21 @@ const Settings = () => {
     marketing: false,
     updates: true,
   });
+
+  useEffect(() => {
+    let mounted = true;
+    async function loadDeviceStatus() {
+      if (!window.electronAPI?.deviceAuth?.getStatus) return;
+      try {
+        const status = await window.electronAPI.deviceAuth.getStatus();
+        if (mounted) setDeviceStatus(status);
+      } catch (_) {}
+    }
+    loadDeviceStatus();
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const menuItems = [
     { id: 'profile', label: 'Profile Settings', icon: User },
@@ -147,18 +164,18 @@ const Settings = () => {
               <h3 className="font-semibold text-[var(--text-primary)] mb-4">Theme</h3>
               <div className="grid grid-cols-2 gap-4">
                 <button
-                  onClick={() => setDarkMode(false)}
-                  className={`p-4 rounded-xl border-2 transition-all ${!darkMode ? 'border-[var(--accent)] bg-[var(--accent-light)]' : 'border-[var(--border-soft)]'}`}
+                  onClick={() => setTheme('light')}
+                  className={`p-4 rounded-xl border-2 transition-all ${!isDark ? 'border-[var(--accent)] bg-[var(--accent-light)]' : 'border-[var(--border-soft)]'}`}
                 >
-                  <Sun size={24} className={`mx-auto mb-2 ${!darkMode ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'}`} />
-                  <p className={`font-medium ${!darkMode ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'}`}>Light Mode</p>
+                  <Sun size={24} className={`mx-auto mb-2 ${!isDark ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'}`} />
+                  <p className={`font-medium ${!isDark ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'}`}>Light Mode</p>
                 </button>
                 <button
-                  onClick={() => setDarkMode(true)}
-                  className={`p-4 rounded-xl border-2 transition-all ${darkMode ? 'border-[var(--accent)] bg-[var(--accent-light)]' : 'border-[var(--border-soft)]'}`}
+                  onClick={() => setTheme('dark')}
+                  className={`p-4 rounded-xl border-2 transition-all ${isDark ? 'border-[var(--accent)] bg-[var(--accent-light)]' : 'border-[var(--border-soft)]'}`}
                 >
-                  <Moon size={24} className={`mx-auto mb-2 ${darkMode ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'}`} />
-                  <p className={`font-medium ${darkMode ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'}`}>Dark Mode</p>
+                  <Moon size={24} className={`mx-auto mb-2 ${isDark ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'}`} />
+                  <p className={`font-medium ${isDark ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'}`}>Dark Mode</p>
                 </button>
               </div>
             </div>
@@ -233,6 +250,38 @@ const Settings = () => {
                 </div>
               </div>
             </div>
+          </div>
+        );
+
+      case 'integrations':
+        return (
+          <div className="space-y-6">
+            <div>
+              <h2 className="text-xl font-bold text-[var(--text-primary)] mb-1">Cloud Synchronization &amp; Integrations</h2>
+              <p className="text-[var(--text-secondary)]">View workstation cloud registration and sync status</p>
+            </div>
+
+            {deviceStatus?.isEnrolled ? (
+              <div className="p-6 bg-emerald-50 border border-emerald-200 rounded-2xl flex items-start gap-4 text-emerald-900">
+                <ShieldCheck size={22} className="text-emerald-600 flex-shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="font-semibold text-sm">Device Registered for Cloud Sync</h3>
+                  <p className="text-xs text-emerald-800 mt-1">
+                    This workstation holds verified DPAPI device credentials and is authorized for cloud synchronization.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="p-6 bg-amber-50 border border-amber-200 rounded-2xl flex items-start gap-4 text-amber-900">
+                <CloudOff size={22} className="text-amber-600 flex-shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="font-semibold text-sm">Cloud Synchronization Unavailable</h3>
+                  <p className="text-xs text-amber-800 mt-1">
+                    Cloud synchronization requires valid device registration with your organization administrator. Normal local offline pharmacy operations remain fully available.
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
         );
 
