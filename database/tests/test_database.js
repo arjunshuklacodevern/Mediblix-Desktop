@@ -28,6 +28,7 @@ const {
   runInTransaction,
   generateId,
   applyMigrations,
+  isFirstRunSetupRequired,
   CURRENT_SCHEMA_VERSION
 } = require('../db');
 
@@ -76,8 +77,23 @@ async function runTests() {
     console.log(`  ✓ Migration v4 recorded: ${appliedV4.name}`);
     const appliedCurrent = db.prepare('SELECT * FROM schema_migrations WHERE version = ?').get(CURRENT_SCHEMA_VERSION);
     assert(appliedCurrent, `Migration v${CURRENT_SCHEMA_VERSION} not recorded`);
-    assert(CURRENT_SCHEMA_VERSION === 4, `Expected CURRENT_SCHEMA_VERSION = 4, got ${CURRENT_SCHEMA_VERSION}`);
+    assert(CURRENT_SCHEMA_VERSION === 5, `Expected CURRENT_SCHEMA_VERSION = 5, got ${CURRENT_SCHEMA_VERSION}`);
     console.log(`  ✓ Migration v${CURRENT_SCHEMA_VERSION} recorded: ${appliedCurrent.name}`);
+
+    // Verify Migration 005 GST persistence columns
+    const saleCols = db.prepare("PRAGMA table_info(sales)").all().map(c => c.name);
+    for (const col of ['subtotal_amount', 'discount_amount', 'gst_amount', 'cgst_amount', 'sgst_amount', 'igst_amount', 'extra_charges', 'rate_includes_gst', 'tax_type', 'tax_available']) {
+      assert(saleCols.includes(col), `Missing sales.${col} from Migration 005`);
+    }
+    const saleItemCols = db.prepare("PRAGMA table_info(sale_items)").all().map(c => c.name);
+    for (const col of ['gst_percent', 'taxable_amount', 'gst_amount', 'cgst_amount', 'sgst_amount', 'igst_amount', 'line_total', 'rate_includes_gst']) {
+      assert(saleItemCols.includes(col), `Missing sale_items.${col} from Migration 005`);
+    }
+    const productCols = db.prepare("PRAGMA table_info(products)").all().map(c => c.name);
+    assert(productCols.includes('gst_percent'), 'Missing products.gst_percent from Migration 005');
+    const returnCols = db.prepare("PRAGMA table_info(sale_returns)").all().map(c => c.name);
+    assert(returnCols.includes('refund_gst_amount') && returnCols.includes('refund_taxable_amount'), 'Missing sale_returns refund tax columns from Migration 005');
+    console.log('  ✓ Migration v5 GST persistence columns verified');
 
     // Verify app_metadata table
     const appMetadataTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='app_metadata'").get();
@@ -99,12 +115,10 @@ async function runTests() {
     assert(defaultOrg._id && defaultOrg._id.length === 24, 'Organization _id must be 24-character hexadecimal ObjectId');
     console.log(`  ✓ Default Organization verified: "${defaultOrg.name}" (_id: ${defaultOrg._id})`);
 
-    const admin = db.prepare("SELECT * FROM users WHERE role IN ('org_admin', 'superadmin') OR is_admin = 1").get();
-    assert(admin, 'Pharmacy Manager was not seeded');
-    assert(admin.is_admin === 1, 'Manager is_admin must be 1');
-    assert(admin.role === 'org_admin', `Expected role 'org_admin', got ${admin.role}`);
-    assert(admin.must_change_password === 1, 'Manager must_change_password must be 1');
-    console.log(`  ✓ Pharmacy Manager verified: ${admin.email} (role: ${admin.role}, must_change_password: ${admin.must_change_password})`);
+    const adminCount = db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role IN ('org_admin', 'superadmin') OR is_admin = 1").get().cnt;
+    assert(adminCount === 0, `Fresh DB must defer Manager creation until one-time setup, found ${adminCount}`);
+    assert(isFirstRunSetupRequired(db) === true, 'isFirstRunSetupRequired(db) must return true on fresh DB');
+    console.log('  ✓ Fresh database defers Manager setup cleanly (0 auto-seeded admins, pending_setup)');
 
     const suppliers = db.prepare('SELECT * FROM suppliers WHERE organization_id = ?').all(defaultOrg.id);
     assert(suppliers.length === 3, `Expected 3 suppliers, got ${suppliers.length}`);

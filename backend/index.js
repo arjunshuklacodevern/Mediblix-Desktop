@@ -129,8 +129,8 @@ const PORT = process.env.PORT || 5001;
 let server = null;
 
 if (process.env.NODE_ENV !== "test") {
-  server = app.listen(PORT, () => {
-    console.log(`[Desktop] Server running on port ${PORT} (SQLite local-first)`);
+  server = app.listen(PORT, "127.0.0.1", () => {
+    console.log(`[Desktop] Server running on http://127.0.0.1:${PORT} (SQLite local-first)`);
   });
 }
 

@@ -27,8 +27,10 @@ try {
 const {
   initDatabase,
   closeDatabase,
+  isFirstRunSetupRequired,
   CURRENT_SCHEMA_VERSION
 } = require('../db');
+const organizationRepository = require('../repositories/organizationRepository');
 const {
   getManagerCredentialsPath,
   getWindowsUserSid,
@@ -158,41 +160,43 @@ async function runOnboardingTests() {
     }
 
     // ------------------------------------------------------------------------
-    // TEST 2: Fresh Database Manager Provisioning & Seeding
+    // TEST 2: Fresh Database One-Time Manager Setup & Duplicate Prevention
     // ------------------------------------------------------------------------
-    console.log('\n[TEST 2] Testing fresh database Pharmacy Manager provisioning...');
+    console.log('\n[TEST 2] Testing fresh database one-time Pharmacy Manager setup...');
     const freshDbFile = path.join(tempDir, 'fresh_pharmacy.db');
     const db = initDatabase(freshDbFile);
 
-    // Verify single manager user created
-    const managers = db.prepare("SELECT * FROM users WHERE role = 'org_admin' OR is_admin = 1").all();
-    assert(managers.length === 1, `Expected exactly 1 manager user, found ${managers.length}`);
-    const mgr = managers[0];
-    assert(mgr.role === 'org_admin', `Expected role 'org_admin', got ${mgr.role}`);
-    assert(mgr.is_admin === 1, 'Manager is_admin must be 1');
-    assert(mgr.must_change_password === 1, 'Manager must_change_password must be 1 on first run');
-    console.log(`  ✓ Pharmacy Manager provisioned: ${mgr.email} (must_change_password = 1)`);
+    assert(isFirstRunSetupRequired(db) === true, 'Fresh DB must require one-time Manager setup');
+    const initialManagers = db.prepare("SELECT * FROM users WHERE role = 'org_admin' OR is_admin = 1").all();
+    assert(initialManagers.length === 0, `Expected 0 auto-seeded managers, found ${initialManagers.length}`);
+    const credPath = getManagerCredentialsPath(path.dirname(freshDbFile));
+    assert(!fs.existsSync(credPath), `INITIAL_MANAGER_CREDENTIALS.bin must NOT be created on fresh install (${credPath})`);
 
-    // Verify app_metadata provisioning status
+    const mgr = userRepository.setupInitialManager({
+      name: 'Pharmacy Owner',
+      email: 'owner@testpharmacy.local',
+      password: 'OwnerSecurePassword2026',
+    });
+    assert(mgr && mgr.role === 'org_admin' && mgr.isAdmin === true, 'setupInitialManager created org_admin');
+    assert(mgr.mustChangePassword === false, 'User-chosen password sets must_change_password = 0');
+    assert(bcrypt.compareSync('OwnerSecurePassword2026', mgr.password), 'Manager password bcrypt verified');
+
     const statusMeta = db.prepare("SELECT value FROM app_metadata WHERE key = 'provisioning_status'").get();
     assert(statusMeta && statusMeta.value === 'completed', 'app_metadata provisioning_status is not completed');
-    const attemptMeta = db.prepare("SELECT value FROM app_metadata WHERE key = 'provisioning_attempt_id'").get();
-    assert(attemptMeta && attemptMeta.value, 'app_metadata provisioning_attempt_id is missing');
-    console.log(`  ✓ app_metadata status verified: completed (Attempt ID: ${attemptMeta.value})`);
+    assert(isFirstRunSetupRequired(db) === false, 'isFirstRunSetupRequired must return false after setup');
 
-    // Verify credential file matches stored hash and can be read by Electron presentation flow
-    const credPath = getManagerCredentialsPath(path.dirname(freshDbFile));
-    assert(fs.existsSync(credPath), `Credential file missing at ${credPath}`);
-    const credPkg = readProtectedCredentials(credPath);
-    assert(credPkg.email === mgr.email, 'Credential package email mismatch');
-    assert(credPkg.attemptId === attemptMeta.value, 'Credential package attemptId mismatch');
-    assert(bcrypt.compareSync(credPkg.password, mgr.password), 'Decrypted password failed bcrypt verification against stored hash');
-    console.log('  ✓ Stored DPAPI credential verified against SQLite bcrypt hash');
-
-    // Verify Electron Presentation Flow Payload
-    assert(typeof credPkg.email === 'string' && credPkg.email.length > 0, 'Invalid email in credential presentation payload');
-    assert(typeof credPkg.password === 'string' && credPkg.password.length >= 16, 'Password length too short in presentation payload');
-    console.log(`  ✓ Electron credential delivery presentation payload verified: [${credPkg.email}] (length: ${credPkg.password.length})`);
+    let dupBlocked = false;
+    try {
+      userRepository.setupInitialManager({
+        name: 'Second Manager',
+        email: 'second@testpharmacy.local',
+        password: 'AnotherPassword2026',
+      });
+    } catch (dupErr) {
+      if (dupErr.statusCode === 409) dupBlocked = true;
+    }
+    assert(dupBlocked, 'Duplicate setupInitialManager call was not blocked with 409');
+    console.log('  ✓ One-time Manager setup & duplicate prevention verified');
 
     closeDatabase();
 
@@ -201,40 +205,60 @@ async function runOnboardingTests() {
     // ------------------------------------------------------------------------
     console.log('\n[TEST 3] Testing restart idempotency and hash preservation...');
     const reOpenedDb = initDatabase(freshDbFile);
+    assert(isFirstRunSetupRequired(reOpenedDb) === false, 'Restarted DB must not ask for setup again');
     const reOpenedMgr = reOpenedDb.prepare("SELECT * FROM users WHERE email = ?").get(mgr.email);
     assert(reOpenedMgr.password === mgr.password, 'Manager password hash changed across restart!');
-    assert(reOpenedMgr.must_change_password === 1, 'must_change_password unexpectedly changed');
+    assert(reOpenedMgr.must_change_password === 0, 'must_change_password unexpectedly changed');
     closeDatabase();
     console.log('  ✓ Subsequent startup verified: Existing account and password hash 100% preserved');
 
     // ------------------------------------------------------------------------
-    // TEST 4: Crash-Recovery Scenarios
+    // TEST 4: Existing / Legacy Installation Crash-Recovery & Fail-Closed Guards
     // ------------------------------------------------------------------------
-    console.log('\n[TEST 4] Testing crash-recovery scenarios...');
+    console.log('\n[TEST 4] Testing legacy installation recovery and fail-closed scenarios...');
 
-    // Scenario 4A: Staged file exists, DB committed, status was incomplete -> Recovered cleanly
-    const recoverDbFile = path.join(tempDir, 'recover_valid.db');
-    const recoverDb = initDatabase(recoverDbFile);
-    // Artificially reset status to 'staged' to simulate crash right before status update
-    recoverDb.prepare("UPDATE app_metadata SET value = 'staged' WHERE key = 'provisioning_status'").run();
-    closeDatabase();
+    function createLegacyStagedInstallation(dbPath, withValidCredFile = true, overrideAttemptId = null) {
+      const legacyDb = initDatabase(dbPath);
+      const attemptId = crypto.randomUUID();
+      const rawPwd = 'LegacyStagedPass2026!';
+      const pwdHash = bcrypt.hashSync(rawPwd, bcrypt.genSaltSync(10));
+      const org = legacyDb.prepare("SELECT id FROM organizations WHERE code = 'DEFAULT'").get();
+      if (withValidCredFile) {
+        protectAndStoreCredentials(
+          JSON.stringify({
+            attemptId: overrideAttemptId || attemptId,
+            email: 'manager@mediblix.local',
+            password: rawPwd,
+            passwordHash: pwdHash,
+          }),
+          getManagerCredentialsPath(path.dirname(dbPath))
+        );
+      }
+      legacyDb.prepare(`
+        INSERT INTO users (_id, organization_id, name, email, password, role, is_admin, must_change_password)
+        VALUES (?, ?, 'Pharmacy Manager', 'manager@mediblix.local', ?, 'org_admin', 1, 1)
+      `).run(crypto.randomBytes(12).toString('hex'), org.id, pwdHash);
+      legacyDb.prepare("INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('provisioning_status', 'staged')").run();
+      legacyDb.prepare("INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('provisioning_attempt_id', ?)").run(attemptId);
+      closeDatabase();
+    }
 
-    // Re-opening should verify credential file against attemptId, email, hash and promote to 'completed'
+    // Scenario 4A: Legacy incomplete status with existing manager & valid .bin proof -> Recovered cleanly
+    const recoverDir = path.join(tempDir, 's4a');
+    fs.mkdirSync(recoverDir, { recursive: true });
+    const recoverDbFile = path.join(recoverDir, 'recover_valid.db');
+    createLegacyStagedInstallation(recoverDbFile, true);
     const recoveredDb = initDatabase(recoverDbFile);
     const recoveredStatus = recoveredDb.prepare("SELECT value FROM app_metadata WHERE key = 'provisioning_status'").get();
     assert(recoveredStatus.value === 'completed', `Expected status completed, got ${recoveredStatus.value}`);
     closeDatabase();
-    console.log('  ✓ Scenario 4A: Incomplete status with valid credential recovered cleanly');
+    console.log('  ✓ Scenario 4A: Legacy incomplete status with valid credential recovered cleanly');
 
     // Scenario 4B: Incomplete status with missing credential file -> Fail closed!
-    const failClosedDbFile = path.join(tempDir, 'fail_closed.db');
-    const failClosedDb = initDatabase(failClosedDbFile);
-    failClosedDb.prepare("UPDATE app_metadata SET value = 'staged' WHERE key = 'provisioning_status'").run();
-    closeDatabase();
-    // Delete the credential file to simulate corrupted state
-    const failCredFile = getManagerCredentialsPath(path.dirname(failClosedDbFile));
-    if (fs.existsSync(failCredFile)) fs.unlinkSync(failCredFile);
-
+    const failClosedDir = path.join(tempDir, 's4b');
+    fs.mkdirSync(failClosedDir, { recursive: true });
+    const failClosedDbFile = path.join(failClosedDir, 'fail_closed.db');
+    createLegacyStagedInstallation(failClosedDbFile, false);
     let failClosedCaught = false;
     try {
       initDatabase(failClosedDbFile);
@@ -247,13 +271,10 @@ async function runOnboardingTests() {
     console.log('  ✓ Scenario 4B: Missing credential file correctly triggered fail-closed halt');
 
     // Scenario 4C: AttemptId mismatch between credential file and app_metadata -> Fail closed!
-    const mismatchDbFile = path.join(tempDir, 'mismatch_attempt.db');
-    const mismatchDb = initDatabase(mismatchDbFile);
-    mismatchDb.prepare("UPDATE app_metadata SET value = 'staged' WHERE key = 'provisioning_status'").run();
-    // Tamper with committed attempt ID
-    mismatchDb.prepare("UPDATE app_metadata SET value = ? WHERE key = 'provisioning_attempt_id'").run(crypto.randomUUID());
-    closeDatabase();
-
+    const mismatchDir = path.join(tempDir, 's4c');
+    fs.mkdirSync(mismatchDir, { recursive: true });
+    const mismatchDbFile = path.join(mismatchDir, 'mismatch_attempt.db');
+    createLegacyStagedInstallation(mismatchDbFile, true, crypto.randomUUID());
     let mismatchCaught = false;
     try {
       initDatabase(mismatchDbFile);
@@ -265,45 +286,18 @@ async function runOnboardingTests() {
     assert(mismatchCaught, 'Did not fail closed when attemptId mismatched in recovery!');
     console.log('  ✓ Scenario 4C: Mismatched attempt ID correctly triggered fail-closed halt');
 
-    // Scenario 4D: Valid pre-staged credential file exists on disk BEFORE DB creation -> Reused without overwriting
-    const prestageDir = path.join(tempDir, 'prestage_test');
-    fs.mkdirSync(prestageDir, { recursive: true });
-    const prestageDbFile = path.join(prestageDir, 'prestage.db');
-    const prestageCredFile = getManagerCredentialsPath(prestageDir);
-
-    const stagedAttemptId = crypto.randomUUID();
-    const stagedPassword = 'PreStagedPassword!2026';
-    const stagedSalt = bcrypt.genSaltSync(10);
-    const stagedHash = bcrypt.hashSync(stagedPassword, stagedSalt);
-    const stagedPackage = {
-      attemptId: stagedAttemptId,
-      email: 'manager@mediblix.local',
-      password: stagedPassword,
-      passwordHash: stagedHash,
-      createdAt: new Date().toISOString()
-    };
-    protectAndStoreCredentials(JSON.stringify(stagedPackage), prestageCredFile);
-
-    // Initializing fresh database with existing valid staged credential file
-    const prestageDb = initDatabase(prestageDbFile);
-    const createdManager = prestageDb.prepare("SELECT * FROM users WHERE email = 'manager@mediblix.local'").get();
-    assert(createdManager, 'Manager was not created with pre-staged credentials');
-    assert(createdManager.password === stagedHash, 'Pre-staged password hash was overwritten!');
-    assert(bcrypt.compareSync(stagedPassword, createdManager.password), 'Password verification failed for pre-staged credential');
-    const prestageAttemptMeta = prestageDb.prepare("SELECT value FROM app_metadata WHERE key = 'provisioning_attempt_id'").get();
-    assert(prestageAttemptMeta.value === stagedAttemptId, 'Provisioning attempt ID did not preserve staged attemptId');
-    closeDatabase();
-    console.log('  ✓ Scenario 4D: Pre-staged credential file on disk was safely reused without overwriting');
-
     // Scenario 4E: Multiple administrative accounts detected during incomplete onboarding -> Fail safely!
     const multiAdminDbFile = path.join(tempDir, 'multi_admin.db');
     const multiAdminDb = initDatabase(multiAdminDbFile);
-    multiAdminDb.prepare("UPDATE app_metadata SET value = 'staged' WHERE key = 'provisioning_status'").run();
-    // Insert a second administrative account
+    const multiOrg = multiAdminDb.prepare("SELECT id FROM organizations WHERE code = 'DEFAULT'").get();
     multiAdminDb.prepare(`
       INSERT INTO users (_id, organization_id, name, email, password, role, is_admin)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run('admin_two_id', 1, 'Second Admin', 'admin2@mediblix.local', 'some_bcrypt_hash', 'superadmin', 1);
+      VALUES (?, ?, 'First Admin', 'admin1@mediblix.local', 'hash1', 'org_admin', 1)
+    `).run('admin_one_id', multiOrg.id);
+    multiAdminDb.prepare(`
+      INSERT INTO users (_id, organization_id, name, email, password, role, is_admin)
+      VALUES (?, ?, 'Second Admin', 'admin2@mediblix.local', 'hash2', 'superadmin', 1)
+    `).run('admin_two_id', multiOrg.id);
     closeDatabase();
 
     let multiAdminCaught = false;
@@ -318,12 +312,11 @@ async function runOnboardingTests() {
     console.log('  ✓ Scenario 4E: Multiple administrative accounts detected correctly triggered fail-safe halt');
 
     // ------------------------------------------------------------------------
-    // TEST 5: Concurrent First-Run Provisioning Across Worker Threads
+    // TEST 5: Concurrent First-Run Setup Across Worker Threads
     // ------------------------------------------------------------------------
-    console.log('\n[TEST 5] Testing concurrent first-run provisioning across Worker Threads...');
+    console.log('\n[TEST 5] Testing concurrent first-run setup across Worker Threads...');
     const concurrentDbFile = path.join(tempDir, 'concurrent_first_run.db');
 
-    // Pre-initialize WAL mode on file to prevent initial pragma contention between simultaneous worker threads
     let DatabaseModule;
     try {
       DatabaseModule = require('better-sqlite3');
@@ -334,38 +327,46 @@ async function runOnboardingTests() {
     preConn.pragma('journal_mode = WAL');
     preConn.close();
 
+    // Initialize schema & default org before racing setupInitialManager across two workers
+    initDatabase(concurrentDbFile);
+    closeDatabase();
+
     const workerScript = `
       const { parentPort, workerData } = require('worker_threads');
-      const path = require('path');
       const { initDatabase, closeDatabase } = require(workerData.dbModulePath);
+      const userRepository = require(workerData.userRepoPath);
 
       const barrier = new Int32Array(workerData.sharedBuffer);
       Atomics.wait(barrier, 0, 0);
 
       try {
-        const db = initDatabase(workerData.dbPath);
+        initDatabase(workerData.dbPath);
+        userRepository.setupInitialManager({
+          name: 'Concurrent Manager ' + workerData.tag,
+          email: 'manager_' + workerData.tag + '@mediblix.local',
+          password: 'ConcurrentPass2026',
+        });
         closeDatabase();
         parentPort.postMessage({ success: true });
       } catch (err) {
-        parentPort.postMessage({ success: false, error: err.message });
+        try { closeDatabase(); } catch (_) {}
+        parentPort.postMessage({ success: false, statusCode: err.statusCode || 500, error: err.message });
       }
     `;
 
     const sharedBuffer = new SharedArrayBuffer(4);
     const barrier = new Int32Array(sharedBuffer);
     const dbModulePath = path.resolve(__dirname, '../db.js');
+    const userRepoPath = path.resolve(__dirname, '../repositories/userRepository.js');
 
-    const workerOptions = {
+    const workerA = new Worker(workerScript, {
       eval: true,
-      workerData: {
-        dbPath: concurrentDbFile,
-        dbModulePath,
-        sharedBuffer
-      }
-    };
-
-    const workerA = new Worker(workerScript, workerOptions);
-    const workerB = new Worker(workerScript, workerOptions);
+      workerData: { dbPath: concurrentDbFile, dbModulePath, userRepoPath, sharedBuffer, tag: 'A' }
+    });
+    const workerB = new Worker(workerScript, {
+      eval: true,
+      workerData: { dbPath: concurrentDbFile, dbModulePath, userRepoPath, sharedBuffer, tag: 'B' }
+    });
 
     const pA = new Promise((resolve) => workerA.on('message', resolve));
     const pB = new Promise((resolve) => workerB.on('message', resolve));
@@ -375,22 +376,32 @@ async function runOnboardingTests() {
     Atomics.notify(barrier, 0, 2);
 
     const [resA, resB] = await Promise.all([pA, pB]);
-    assert(resA.success, `Worker A failed: ${resA.error}`);
-    assert(resB.success, `Worker B failed: ${resB.error}`);
+    const successes = [resA, resB].filter(r => r.success);
+    const conflicts = [resA, resB].filter(r => !r.success && r.statusCode === 409);
+    assert(successes.length === 1 && conflicts.length === 1, `Expected 1 success and 1 conflict (got ${successes.length} success, ${conflicts.length} conflict)`);
 
     // Verify exactly 1 manager provisioned
     const verifyDb = initDatabase(concurrentDbFile);
     const managerCount = verifyDb.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'org_admin'").get().cnt;
-    assert(managerCount === 1, `Expected 1 manager under concurrent first-run, found ${managerCount}`);
+    assert(managerCount === 1, `Expected 1 manager under concurrent first-run setup, found ${managerCount}`);
     closeDatabase();
-    console.log('  ✓ Concurrent first-run verified: Exactly 1 Pharmacy Manager created with zero conflicts');
+    console.log('  ✓ Concurrent first-run setup verified: Exactly 1 Pharmacy Manager created with 409 conflict rejection');
 
     // ------------------------------------------------------------------------
-    // TEST 6: Mandatory Password Change & History Enforcement
+    // TEST 6: Mandatory Password Change & History Enforcement (Legacy Compatibility)
     // ------------------------------------------------------------------------
     console.log('\n[TEST 6] Testing password update, history tracking and session invalidation...');
     const authDb = initDatabase(freshDbFile);
-    const userToUpdate = userRepository.findByEmail('manager@mediblix.local');
+    const defaultOrg = organizationRepository.findByCode('DEFAULT');
+    const userToUpdate = userRepository.create({
+      organization: defaultOrg._id,
+      name: 'Legacy Force Change User',
+      email: 'legacy.force@mediblix.local',
+      password: 'TempPassword2026',
+      role: 'staff',
+      isAdmin: false,
+      mustChangePassword: true,
+    });
     assert(userToUpdate.mustChangePassword === true, 'userToUpdate must have mustChangePassword = true');
 
     const initialHash = userToUpdate.password;

@@ -69,7 +69,7 @@ const LoginPage = () => {
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="admin@Mediblix.com"
+                  placeholder="manager@pharmacy.com"
                   className="w-full pl-10 pr-4 py-3.5 bg-[var(--bg-main)] border border-[var(--border-soft)] rounded-2xl text-[var(--text-primary)] text-sm focus:outline-none focus:ring-4 focus:ring-green-500/10 focus:border-green-600 transition-all placeholder:text-[var(--text-secondary)]/50 shadow-sm"
                   required
                 />

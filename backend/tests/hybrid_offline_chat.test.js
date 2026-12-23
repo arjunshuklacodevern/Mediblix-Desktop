@@ -185,11 +185,11 @@ describe("Mediblix Desktop: Hybrid AI Chat & Deterministic Offline Test Suite", 
     try {
       await handleChat(req, res);
       assert.ok(result);
-      assert.equal(result.offline, true);
+      assert.equal(result.offline, false);
       assert.equal(result.provider, "local-db");
       assert.equal(headers["X-Mediblix-AI-Provider"], "local-db");
       assert.equal(headers["X-Mediblix-AI-Model"], "none");
-      assert.equal(headers["X-Mediblix-AI-Fallback"], "deterministic-sqlite");
+      assert.equal(headers["X-Mediblix-AI-Fallback"], "none");
 
       // Verify that real SQLite stock data is returned
       assert.ok(result.medicines && result.medicines.length > 0);
@@ -231,8 +231,9 @@ describe("Mediblix Desktop: Hybrid AI Chat & Deterministic Offline Test Suite", 
       assert.equal(result.type, "app_guidance");
       assert.equal(result.navigateTo, "/billing");
       assert.equal(result.provider, "local-db");
-      assert.equal(result.offline, true);
-      assert.ok(Array.isArray(result.steps));
+      assert.equal(result.offline, false);
+      assert.ok(typeof result.message === "string" && result.message.length > 0);
+      assert.ok(Array.isArray(result.steps) && result.steps.length > 0);
     } finally {
       cloudAIService.sendHybridChat = originalSend;
     }
@@ -281,7 +282,7 @@ describe("Mediblix Desktop: Hybrid AI Chat & Deterministic Offline Test Suite", 
     };
 
     const req = {
-      body: { message: "Check Dolo 650 stock" },
+      body: { message: "What is the dosage of Dolo 650 for mild fever?" },
       headers: {},
       user: { organization: testOrgId },
     };

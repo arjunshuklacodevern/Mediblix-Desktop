@@ -8,7 +8,7 @@
 
 const path = require('path');
 const fs = require('fs');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const { resolveNodeBinary } = require('../backend-supervisor');
 
 const TASK_NAME = 'MediblixNightlySync';
@@ -53,13 +53,16 @@ function registerDailySyncTask() {
       Register-ScheduledTask -TaskName '${TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force;
     `.replace(/\r?\n\s*/g, ' ');
 
-    execSync(`powershell.exe -NoProfile -NonInteractive -Command "${psCmd}"`, { stdio: 'pipe' });
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], { stdio: 'pipe' });
     return { success: true, message: `Task ${TASK_NAME} registered for daily execution at 02:00 AM with missed-run recovery` };
   } catch (psErr) {
-    // Strategy B: Fallback to standard schtasks CLI
+    // Strategy B: Fallback to standard schtasks CLI (execFileSync avoids cmd.exe quoting issues)
     try {
-      const schCmd = `schtasks /Create /TN "${TASK_NAME}" /TR '${command}' /SC DAILY /ST 02:00 /F`;
-      execSync(schCmd, { stdio: 'pipe' });
+      execFileSync(
+        'schtasks.exe',
+        ['/Create', '/TN', TASK_NAME, '/TR', command, '/SC', 'DAILY', '/ST', '02:00', '/F'],
+        { stdio: 'pipe' }
+      );
       return { success: true, message: `Task ${TASK_NAME} registered for daily execution at 02:00 AM via schtasks` };
     } catch (schErr) {
       return { success: false, message: `Failed to register scheduled task: ${schErr.message}` };
@@ -76,7 +79,10 @@ function verifyScheduledTask() {
   }
 
   try {
-    const output = execSync(`schtasks /Query /TN "${TASK_NAME}" /FO LIST`, { encoding: 'utf8', stdio: 'pipe' });
+    const output = execFileSync('schtasks.exe', ['/Query', '/TN', TASK_NAME, '/FO', 'LIST'], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
     return { exists: true, output: output.trim() };
   } catch (err) {
     return { exists: false, error: err.message };
@@ -89,7 +95,7 @@ function verifyScheduledTask() {
 function unregisterDailySyncTask() {
   if (process.platform !== 'win32') return false;
   try {
-    execSync(`schtasks /Delete /TN "${TASK_NAME}" /F`, { stdio: 'ignore' });
+    execFileSync('schtasks.exe', ['/Delete', '/TN', TASK_NAME, '/F'], { stdio: 'ignore' });
     return true;
   } catch (_) {
     return false;

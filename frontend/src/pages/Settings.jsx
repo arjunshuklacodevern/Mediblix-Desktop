@@ -53,11 +53,12 @@ const Settings = () => {
             
             {/* Avatar Section */}
             <div className="flex items-center gap-6 p-6 bg-[var(--bg-card)] rounded-2xl border border-[var(--border-soft)]">
-              <img 
-                src="https://randomuser.me/api/portraits/men/46.jpg" 
-                alt="Profile"
-                className="w-24 h-24 rounded-2xl object-cover border-2 border-[var(--border-soft)]"
-              />
+              <div
+                aria-label="Profile avatar"
+                className="w-24 h-24 rounded-2xl bg-[var(--bg-soft)] border-2 border-[var(--border-soft)] flex items-center justify-center text-[var(--text-secondary)]"
+              >
+                <User className="w-10 h-10" />
+              </div>
               <div>
                 <h3 className="font-semibold text-[var(--text-primary)]">Profile Photo</h3>
                 <p className="text-sm text-[var(--text-secondary)] mb-3">PNG, JPG or GIF, max 2MB</p>

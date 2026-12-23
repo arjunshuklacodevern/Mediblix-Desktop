@@ -5,6 +5,9 @@
  * renderer-supplied or navigation URL is passed to Electron's shell.openExternal().
  */
 
+const path = require('path');
+const { fileURLToPath } = require('url');
+
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:']);
 const MAX_EXTERNAL_URL_LENGTH = 2048;
 
@@ -84,8 +87,104 @@ function openSafeExternalUrl(rawUrl, openExternalFn) {
   return true;
 }
 
+/**
+ * Checks whether a target file path resolves inside a trusted base directory.
+ *
+ * @param {string} targetPath
+ * @param {string} baseDir
+ * @returns {boolean}
+ */
+function isPathInsideDir(targetPath, baseDir) {
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedBase = path.resolve(baseDir);
+  const normalizedTarget = process.platform === 'win32' ? resolvedTarget.toLowerCase() : resolvedTarget;
+  const normalizedBase = process.platform === 'win32' ? resolvedBase.toLowerCase() : resolvedBase;
+  const rel = path.relative(normalizedBase, normalizedTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Evaluates whether an in-window navigation (`will-navigate`) should be allowed.
+ *
+ * Distinguishes trusted local app navigation from external HTTP/HTTPS and
+ * rejects unexpected protocols or untrusted destinations.
+ *
+ * @param {unknown} rawUrl
+ * @param {object} [options]
+ * @param {boolean} [options.isDev=false]
+ * @param {string[]} [options.allowedDevOrigins=[]]
+ * @param {string | null} [options.distDir=null]
+ * @returns {{ allowed: boolean, kind: string, reason?: string }}
+ */
+function isTrustedNavigationUrl(rawUrl, options = {}) {
+  const { isDev = false, allowedDevOrigins = [], distDir = null } = options;
+
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { allowed: false, kind: 'invalid', reason: 'Navigation URL must be a non-empty string' };
+  }
+
+  if (/[\u0000-\u001F\u007F]/.test(rawUrl)) {
+    return { allowed: false, kind: 'invalid', reason: 'Navigation URL contains forbidden control characters' };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { allowed: false, kind: 'invalid', reason: 'Malformed navigation URL' };
+  }
+
+  if (parsed.protocol === 'devtools:') {
+    return { allowed: true, kind: 'devtools' };
+  }
+
+  if (isDev) {
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      allowedDevOrigins.includes(parsed.origin)
+    ) {
+      return { allowed: true, kind: 'dev-server' };
+    }
+    return {
+      allowed: false,
+      kind: parsed.protocol === 'http:' || parsed.protocol === 'https:' ? 'external-http' : 'unexpected-protocol',
+      reason: `Untrusted navigation in development mode: ${parsed.protocol}//${parsed.host}`,
+    };
+  }
+
+  if (parsed.protocol === 'file:') {
+    if (!distDir) {
+      return { allowed: false, kind: 'untrusted-file', reason: 'No trusted dist directory configured' };
+    }
+    try {
+      const targetPath = fileURLToPath(parsed);
+      if (isPathInsideDir(targetPath, distDir)) {
+        return { allowed: true, kind: 'local-app' };
+      }
+      return { allowed: false, kind: 'untrusted-file', reason: 'File navigation outside packaged frontend directory' };
+    } catch {
+      return { allowed: false, kind: 'untrusted-file', reason: 'Invalid file:// navigation URL' };
+    }
+  }
+
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    return {
+      allowed: false,
+      kind: 'external-http',
+      reason: `External ${parsed.protocol} navigation blocked in production`,
+    };
+  }
+
+  return {
+    allowed: false,
+    kind: 'unexpected-protocol',
+    reason: `Unsupported navigation protocol: ${parsed.protocol}`,
+  };
+}
+
 module.exports = {
   ALLOWED_EXTERNAL_PROTOCOLS,
   validateExternalUrl,
   openSafeExternalUrl,
+  isTrustedNavigationUrl,
 };

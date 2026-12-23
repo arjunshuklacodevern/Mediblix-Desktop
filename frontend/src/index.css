@@ -205,3 +205,50 @@
 .voice-bar:nth-child(3) { animation-delay: 0.3s; }
 .voice-bar:nth-child(4) { animation-delay: 0.45s; }
 .voice-bar:nth-child(5) { animation-delay: 0.6s; }
+
+@media print {
+  html,
+  body,
+  .dark,
+  .dark body {
+    background: #ffffff !important;
+    color: #111827 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  /* Hide all app chrome and everything except the printable invoice root */
+  body * {
+    visibility: hidden !important;
+  }
+
+  .print-invoice-root,
+  .print-invoice-root * {
+    visibility: visible !important;
+    background-color: transparent !important;
+    color: #111827 !important;
+    border-color: #d1d5db !important;
+    box-shadow: none !important;
+  }
+
+  .print-invoice-root {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 24px !important;
+    border: none !important;
+    border-radius: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    z-index: 99999 !important;
+  }
+
+  .print-invoice-root .no-print,
+  .no-print {
+    display: none !important;
+    visibility: hidden !important;
+  }
+}

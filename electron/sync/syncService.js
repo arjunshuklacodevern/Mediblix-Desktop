@@ -439,6 +439,70 @@ function applyPulledChanges(changes, defaultOrgId) {
       }
     }
 
+    // 6. Upsert Purchase Orders (Cloud -> Desktop)
+    if (changes.purchaseOrders && Array.isArray(changes.purchaseOrders)) {
+      const upsertPO = db.prepare(`
+        INSERT INTO purchase_orders (
+          _id, organization_id, supplier_name, supplier_email, supplier_phone,
+          delivery_address, total_amount, status, expected_delivery_date,
+          sync_status, synced_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'synced', datetime('now'), ?, ?)
+        ON CONFLICT(_id) DO UPDATE SET
+          supplier_name = excluded.supplier_name,
+          supplier_email = excluded.supplier_email,
+          supplier_phone = excluded.supplier_phone,
+          delivery_address = excluded.delivery_address,
+          total_amount = excluded.total_amount,
+          status = excluded.status,
+          expected_delivery_date = excluded.expected_delivery_date,
+          sync_status = 'synced',
+          synced_at = datetime('now'),
+          updated_at = excluded.updated_at
+        WHERE excluded.updated_at >= purchase_orders.updated_at OR purchase_orders.sync_status = 'synced'
+      `);
+
+      const getPOId = db.prepare('SELECT id FROM purchase_orders WHERE _id = ?');
+      const deletePOItems = db.prepare('DELETE FROM purchase_order_items WHERE purchase_order_id = ?');
+      const insertPOItem = db.prepare(`
+        INSERT INTO purchase_order_items (
+          purchase_order_id, product_name, sku, quantity, price, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `);
+
+      for (const po of changes.purchaseOrders) {
+        if (!po._id || !po.supplierName) continue;
+        upsertPO.run(
+          po._id,
+          defaultOrgId,
+          po.supplierName,
+          po.supplierEmail || '',
+          po.supplierPhone || '',
+          po.deliveryAddress || '',
+          Number(po.totalAmount) || 0,
+          po.status || 'Pending',
+          po.expectedDeliveryDate || null,
+          po.createdAt || new Date().toISOString(),
+          po.updatedAt || new Date().toISOString()
+        );
+
+        const poRow = getPOId.get(po._id);
+        if (poRow && Array.isArray(po.items)) {
+          deletePOItems.run(poRow.id);
+          for (const item of po.items) {
+            insertPOItem.run(
+              poRow.id,
+              item.productName || 'Item',
+              item.sku || 'SKU',
+              Number(item.quantity) || 1,
+              Number(item.price) || 0,
+              item.createdAt || new Date().toISOString()
+            );
+          }
+        }
+        appliedCount++;
+      }
+    }
+
     return { appliedCount, tombstonesCount };
   });
 }

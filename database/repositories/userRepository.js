@@ -76,9 +76,9 @@ const userRepository = {
 
     const info = db.prepare(`
       INSERT INTO users (
-        _id, organization_id, name, email, password, role, is_admin,
+        _id, organization_id, name, email, password, role, is_admin, must_change_password,
         session_version, active_session_key, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       _id,
       orgInternalId,
@@ -87,13 +87,125 @@ const userRepository = {
       passwordHash,
       data.role || 'staff',
       data.isAdmin ? 1 : 0,
+      data.mustChangePassword ? 1 : 0,
       1,
       data.activeSessionKey || null,
       now,
       now
     );
 
+    if (data.role === 'org_admin' || data.role === 'superadmin' || data.isAdmin) {
+      db.prepare(`
+        INSERT INTO app_metadata (key, value, updated_at)
+        VALUES ('provisioning_status', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+          value = CASE WHEN app_metadata.value = 'pending_setup' THEN 'completed' ELSE app_metadata.value END,
+          updated_at = datetime('now')
+      `).run();
+    }
+
     return this.findById(info.lastInsertRowid);
+  },
+
+  /**
+   * Returns true only when initial onboarding is incomplete and zero admin/manager accounts exist.
+   */
+  isSetupRequired() {
+    const db = getDatabase();
+    const statusRow = db.prepare("SELECT value FROM app_metadata WHERE key = 'provisioning_status'").get();
+    if (statusRow && statusRow.value === 'completed') {
+      return false;
+    }
+    const adminCount = db.prepare(`
+      SELECT COUNT(*) as count FROM users
+      WHERE role IN ('org_admin', 'superadmin') OR is_admin = 1
+    `).get().count;
+    return Number(adminCount) === 0;
+  },
+
+  /**
+   * Atomically creates the single initial Pharmacy Manager (org_admin) and marks provisioning completed.
+   * Uses BEGIN IMMEDIATE via .immediate() to prevent concurrent duplicate setup race conditions.
+   */
+  setupInitialManager({ name, email, password, sessionKey = null, activeDeviceInfo = null, logEntry = null }) {
+    const db = getDatabase();
+    const normalizedEmail = String(email || '').toLowerCase().trim();
+    const trimmedName = String(name || '').trim();
+    const now = new Date().toISOString();
+
+    const salt = bcrypt.genSaltSync(10);
+    const passwordHash = bcrypt.hashSync(password, salt);
+
+    const runAtomicSetup = db.transaction(() => {
+      const statusRow = db.prepare("SELECT value FROM app_metadata WHERE key = 'provisioning_status'").get();
+      if (statusRow && statusRow.value === 'completed') {
+        const err = new Error('Initial Manager setup has already been completed.');
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const existingAdmins = db.prepare(`
+        SELECT COUNT(*) as count FROM users
+        WHERE role IN ('org_admin', 'superadmin') OR is_admin = 1
+      `).get().count;
+      if (Number(existingAdmins) > 0) {
+        const err = new Error('An initial Manager account already exists.');
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const existingEmail = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
+      if (existingEmail) {
+        const err = new Error('A user with this email already exists.');
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const orgRow =
+        db.prepare("SELECT id FROM organizations WHERE code = 'DEFAULT' LIMIT 1").get() ||
+        db.prepare('SELECT id FROM organizations ORDER BY id ASC LIMIT 1').get();
+      if (!orgRow) {
+        const err = new Error('Default pharmacy organization is missing from database.');
+        err.statusCode = 500;
+        throw err;
+      }
+
+      const _id = generateId();
+      const logs = logEntry ? [logEntry] : [];
+
+      const info = db.prepare(`
+        INSERT INTO users (
+          _id, organization_id, name, email, password, role, is_admin, must_change_password,
+          session_version, active_session_key, active_device_info, device_access_logs, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'org_admin', 1, 0, 1, ?, ?, ?, ?, ?)
+      `).run(
+        _id,
+        orgRow.id,
+        trimmedName,
+        normalizedEmail,
+        passwordHash,
+        sessionKey,
+        JSON.stringify(activeDeviceInfo || {}),
+        JSON.stringify(logs),
+        now,
+        now
+      );
+
+      db.prepare(`
+        INSERT INTO app_metadata (key, value, updated_at) VALUES ('provisioning_status', 'completed', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET value = 'completed', updated_at = datetime('now')
+      `).run();
+
+      db.prepare(`
+        INSERT INTO app_metadata (key, value, updated_at) VALUES ('provisioning_attempt_id', 'local-setup', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+      `).run();
+
+      return info.lastInsertRowid;
+    });
+
+    const insertedId = runAtomicSetup.immediate();
+    return this.findById(insertedId);
   },
 
   matchPassword(enteredPassword, storedHash) {

@@ -132,10 +132,12 @@ async function buildSlowServer(delayMs = 5000) {
       res.end(JSON.stringify({ status: "ok" }));
       return;
     }
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (res.writableEnded) return;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ choices: [{ message: { content: "{}" } }] }));
     }, delayMs);
+    req.on("close", () => clearTimeout(timer));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return { server, url: `http://127.0.0.1:${server.address().port}` };
@@ -419,8 +421,13 @@ async function run() {
 
   {
     const res = await api("POST", "/api/medagent/chat", { message: "headache and fever" });
-    assert(res.status === 503, "MedAgent symptom query returns 503 with no provider");
-    assert(res.json.type === "error", "MedAgent reports an error type, not a fake answer");
+    assert(res.status === 200 && res.json.offline === true, "MedAgent symptom query engages deterministic offline fallback when Cloud AI is unavailable");
+    assert(
+      res.json.provider === "local-db" &&
+        !res.json.medicines?.length &&
+        /offline|internet connection/i.test(res.json.message || ""),
+      "MedAgent explains internet requirement honestly without fabricating medicines"
+    );
   }
 
   {
@@ -526,8 +533,12 @@ async function run() {
 
   {
     // Gemini hangs → provider timeout, falls back offline for invoice and returns 503 for bill.
+    let slowGeminiTimer = null;
     const restore = await withGeminiStub({
-      response: () => new Promise((resolve) => setTimeout(() => resolve({ status: 200, body: geminiOk([]).body }), 5000)),
+      response: () =>
+        new Promise((resolve) => {
+          slowGeminiTimer = setTimeout(() => resolve({ status: 200, body: geminiOk([]).body }), 5000);
+        }),
     });
     try {
       const started = Date.now();
@@ -545,6 +556,7 @@ async function run() {
       });
       assert(billRes.status === 503, "Gemini timeout is reported as unavailable on parse-bill");
     } finally {
+      if (slowGeminiTimer) clearTimeout(slowGeminiTimer);
       restore();
     }
   }
@@ -581,7 +593,7 @@ async function run() {
       restoreEnv("MEDIBLIX_LOCAL_TEXT_TIMEOUT_MS", previousTimeout);
       localAIService.resetHealthCache();
       slow.server.closeAllConnections?.();
-      slow.server.close();
+      await new Promise((resolve) => slow.server.close(resolve));
     }
   }
 
@@ -600,7 +612,7 @@ async function run() {
       restoreEnv("MEDIBLIX_LOCAL_AI_BASE_URL", previousUrl);
       localAIService.resetHealthCache();
       broken.server.closeAllConnections?.();
-      broken.server.close();
+      await new Promise((resolve) => broken.server.close(resolve));
     }
   }
 
@@ -624,7 +636,7 @@ async function run() {
       restoreEnv("MEDIBLIX_LOCAL_AI_BASE_URL", previousUrl);
       localAIService.resetHealthCache();
       engineBroken.server.closeAllConnections?.();
-      engineBroken.server.close();
+      await new Promise((resolve) => engineBroken.server.close(resolve));
     }
   }
 
@@ -784,5 +796,5 @@ run()
     console.log("\n=================================================");
     console.log(` Summary: ${passed} Passed, ${failed} Failed, ${skipped} Skipped`);
     console.log("=================================================");
-    process.exit(failed > 0 ? 1 : 0);
+    process.exitCode = failed > 0 ? 1 : 0;
   });

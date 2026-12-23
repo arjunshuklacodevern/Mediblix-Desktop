@@ -37,10 +37,9 @@ try {
 }
 
 const { CURRENT_SCHEMA_VERSION, MIGRATIONS } = require('./schema');
-const { getManagerCredentialsPath, protectAndStoreCredentials, readProtectedCredentials } = require('./credentials');
+const { getManagerCredentialsPath, readProtectedCredentials } = require('./credentials');
 
-// True only when THIS process provisioned the initial manager. The Electron
-// first-run notice keys off this, so an ordinary launch never replays it.
+// True only when THIS process provisioned the initial manager (legacy recovery only).
 let provisionedManagerThisLaunch = false;
 
 function wasSuperadminProvisionedThisLaunch() {
@@ -266,88 +265,12 @@ function seedDefaults(db) {
         );
       }
     } else {
-      // No manager exists in DB. Check if a valid staged credential file already exists on disk.
-      // Never blindly overwrite a potentially valid staged credential.
-      let attemptId;
-      let rawPassword;
-      let passwordHash;
-
-      if (fs.existsSync(credFilePath)) {
-        try {
-          const pkg = readProtectedCredentials(credFilePath);
-          if (
-            pkg &&
-            typeof pkg.attemptId === 'string' &&
-            pkg.attemptId.length > 0 &&
-            pkg.email === managerEmail &&
-            typeof pkg.password === 'string' &&
-            typeof pkg.passwordHash === 'string' &&
-            bcrypt.compareSync(pkg.password, pkg.passwordHash)
-          ) {
-            console.log('[DB] Valid pre-staged protected credential file found; reusing staged credentials for account creation.');
-            attemptId = pkg.attemptId;
-            rawPassword = pkg.password;
-            passwordHash = pkg.passwordHash;
-          }
-        } catch (err) {
-          console.warn('[DB] Existing credential file could not be parsed/decrypted:', err.message);
-        }
-      }
-
-      if (!passwordHash) {
-        attemptId = crypto.randomUUID();
-        rawPassword = crypto.randomBytes(12).toString('base64url'); // 16 characters URL-safe high-entropy
-        const salt = bcrypt.genSaltSync(10);
-        passwordHash = bcrypt.hashSync(rawPassword, salt);
-
-        // Stage and protect credential file FIRST before committing to SQLite
-        const credentialPackage = {
-          attemptId,
-          email: managerEmail,
-          password: rawPassword,
-          passwordHash,
-          createdAt: new Date().toISOString()
-        };
-
-        try {
-          protectAndStoreCredentials(JSON.stringify(credentialPackage), credFilePath);
-        } catch (fileErr) {
-          throw new Error(`[DB] Failed to stage protected initial credentials file: ${fileErr.message}`);
-        }
-      }
-
-      const userId = generateId();
-
-      // Atomic commit: Insert manager with must_change_password = 1, record attemptId, and mark completed
-      const runProvisionTx = db.transaction(() => {
-        db.prepare(`
-          INSERT INTO users (
-            _id, organization_id, name, email, password, role, is_admin, must_change_password
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)
-        `).run(
-          userId,
-          defaultOrg.id,
-          'Pharmacy Manager',
-          managerEmail,
-          passwordHash,
-          'org_admin',
-          1
-        );
-
-        db.prepare(`
-          INSERT INTO app_metadata (key, value, updated_at) VALUES ('provisioning_status', 'completed', datetime('now'))
-          ON CONFLICT(key) DO UPDATE SET value = 'completed', updated_at = datetime('now')
-        `).run();
-
-        db.prepare(`
-          INSERT INTO app_metadata (key, value, updated_at) VALUES ('provisioning_attempt_id', ?, datetime('now'))
-          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
-        `).run(attemptId);
-      });
-
-      runProvisionTx();
-      provisionedManagerThisLaunch = true;
-      console.log('[DB] Successfully provisioned initial Pharmacy Manager:', managerEmail);
+      // Fresh installation: defer Manager account creation to the explicit one-time UI setup screen.
+      // Never auto-generate random passwords or INITIAL_MANAGER_CREDENTIALS.bin files.
+      db.prepare(`
+        INSERT OR IGNORE INTO app_metadata (key, value, updated_at)
+        VALUES ('provisioning_status', 'pending_setup', datetime('now'))
+      `).run();
     }
   }
 
@@ -465,11 +388,27 @@ function initDatabase(customPath) {
 
   // Seed baseline records if needed. The provisioning flag describes this
   // initialisation only, so it is reset before seeding runs.
-  provisionedSuperadminThisLaunch = false;
+  provisionedManagerThisLaunch = false;
   seedDefaults(db);
 
   dbInstance = db;
   return dbInstance;
+}
+
+/**
+ * Returns true when no administrative Manager account exists and onboarding is not completed.
+ */
+function isFirstRunSetupRequired(dbArg = null) {
+  const db = dbArg || getDatabase();
+  const statusMeta = db.prepare("SELECT value FROM app_metadata WHERE key = 'provisioning_status'").get();
+  if (statusMeta && statusMeta.value === 'completed') {
+    return false;
+  }
+  const row = db.prepare(`
+    SELECT COUNT(*) as count FROM users
+    WHERE role IN ('org_admin', 'superadmin') OR is_admin = 1
+  `).get();
+  return Number(row?.count || 0) === 0;
 }
 
 /**
@@ -516,6 +455,7 @@ module.exports = {
   seedDefaults,
   wasSuperadminProvisionedThisLaunch,
   wasManagerProvisionedThisLaunch,
+  isFirstRunSetupRequired,
   getDefaultDbPath,
   getCanonicalDbPath,
   getCanonicalDbDir,

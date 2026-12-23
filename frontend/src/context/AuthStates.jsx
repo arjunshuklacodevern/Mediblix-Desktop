@@ -8,6 +8,8 @@ import MandatoryPasswordChangeModal from "../components/MandatoryPasswordChangeM
 const AuthState = (props) => {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [setupLoading, setSetupLoading] = useState(true);
   const [error, setError] = useState(null);
   const [isFrozenModalOpen, setIsFrozenModalOpen] = useState(false);
   const [frozenOrgName, setFrozenOrgName] = useState("");
@@ -18,23 +20,50 @@ const AuthState = (props) => {
   });
 
   useEffect(() => {
-    const loggedInUser = localStorage.getItem("userInfo");
-    if (loggedInUser) {
+    let mounted = true;
+
+    async function initAuthAndSetupState() {
+      let setupRequired = false;
       try {
-        const parsed = JSON.parse(loggedInUser);
-        setUser(parsed);
-        if (parsed.organization?.name) {
-          setFrozenOrgName(parsed.organization.name);
-          setExpiredInfo({
-            organizationName: parsed.organization.name,
-            expiresAt: parsed.organization.subscriptionExpiresAt,
-          });
-        }
-      } catch (e) {
-        localStorage.removeItem("userInfo");
+        const backendUrl = import.meta.env.VITE_BACKEND_URL || "";
+        const { data } = await axios.get(`${backendUrl}/api/users/setup-status`);
+        setupRequired = Boolean(data?.needsSetup);
+      } catch (_) {
+        setupRequired = false;
       }
+
+      if (!mounted) return;
+      setNeedsSetup(setupRequired);
+
+      if (setupRequired) {
+        // Clear any stale browser session from a prior/deleted DB
+        localStorage.removeItem("userInfo");
+        localStorage.removeItem("active_device_session");
+        setUser(null);
+      } else {
+        const loggedInUser = localStorage.getItem("userInfo");
+        if (loggedInUser) {
+          try {
+            const parsed = JSON.parse(loggedInUser);
+            setUser(parsed);
+            if (parsed.organization?.name) {
+              setFrozenOrgName(parsed.organization.name);
+              setExpiredInfo({
+                organizationName: parsed.organization.name,
+                expiresAt: parsed.organization.subscriptionExpiresAt,
+              });
+            }
+          } catch (e) {
+            localStorage.removeItem("userInfo");
+          }
+        }
+      }
+
+      setSetupLoading(false);
+      setLoading(false);
     }
-    setLoading(false);
+
+    initAuthAndSetupState();
 
     const handleFrozenEvent = (e) => {
       if (e.detail?.organizationName) {
@@ -67,6 +96,7 @@ const AuthState = (props) => {
     window.addEventListener("Mediblix:session_revoked", handleSessionRevokedEvent);
 
     return () => {
+      mounted = false;
       window.removeEventListener("Mediblix:account_frozen", handleFrozenEvent);
       window.removeEventListener("Mediblix:subscription_expired", handleExpiredEvent);
       window.removeEventListener("Mediblix:session_revoked", handleSessionRevokedEvent);
@@ -176,6 +206,43 @@ const AuthState = (props) => {
     }
   };
 
+  const setupManager = async ({ name, email, password, confirmPassword }) => {
+    try {
+      const backendUrl = import.meta.env.VITE_BACKEND_URL || "";
+      const { data } = await axios.post(
+        `${backendUrl}/api/users/setup-manager`,
+        { name, email, password, confirmPassword },
+        {
+          headers: {
+            "Content-Type": "application/json",
+          },
+        }
+      );
+
+      if (data.sessionKey) {
+        localStorage.setItem("active_device_session", data.sessionKey);
+      }
+
+      localStorage.setItem("userInfo", JSON.stringify(data));
+      setNeedsSetup(false);
+      setUser(data);
+      if (data.organization?.name) {
+        setFrozenOrgName(data.organization.name);
+        setExpiredInfo({
+          organizationName: data.organization.name,
+          expiresAt: data.organization.subscriptionExpiresAt,
+        });
+      }
+      setError(null);
+      return data;
+    } catch (err) {
+      const message =
+        err.response?.data?.message || err.message || "Failed to complete Manager setup.";
+      setError(message);
+      throw new Error(message);
+    }
+  };
+
   const logout = async () => {
     try {
       const userInfoStr = localStorage.getItem("userInfo");
@@ -209,8 +276,11 @@ const AuthState = (props) => {
       value={{
         user,
         login,
+        setupManager,
         logout,
         loading,
+        setupLoading,
+        needsSetup,
         error,
         setError,
         isFrozenModalOpen,

@@ -27,19 +27,50 @@ const fs = require('fs');
 const { spawn } = require('child_process');
 // `database/` ships as an extra resource (outside app.asar), so a packaged app
 // must load it from resourcesPath instead of through the asar bundle.
-const { getOrCreateJwtSecret } =
+const { getOrCreateJwtSecret, getCanonicalDbDir } =
   process.resourcesPath && !process.defaultApp
     ? require(path.join(process.resourcesPath, 'database', 'paths.js'))
     : require('../database/paths');
 
 const DEFAULT_PORT = 5001;
-const DEFAULT_STARTUP_TIMEOUT_MS = 15000;
+const DEFAULT_STARTUP_TIMEOUT_MS = 30000;
 const DEFAULT_HEALTH_POLL_INTERVAL_MS = 250;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000;
+const MAX_OUTPUT_BUFFER_CHARS = 2000;
+const MAX_LOG_FILE_BYTES = 256 * 1024;
 
 let backendChild = null;
 let isBackendSpawnedByElectron = false;
 let shutdownPromise = null;
+
+function getDefaultStartupLogPath() {
+  return path.join(getCanonicalDbDir(), 'logs', 'backend-startup.log');
+}
+
+function appendBoundedBuffer(current, text, maxLen = MAX_OUTPUT_BUFFER_CHARS) {
+  const next = current + text + '\n';
+  return next.length > maxLen ? next.slice(-maxLen) : next;
+}
+
+function appendStartupLog(logPath, message) {
+  if (!logPath) return;
+  try {
+    const dir = path.dirname(logPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    if (fs.existsSync(logPath)) {
+      const stat = fs.statSync(logPath);
+      if (stat.size > MAX_LOG_FILE_BYTES) {
+        const tail = fs.readFileSync(logPath, 'utf8').slice(-Math.floor(MAX_LOG_FILE_BYTES / 2));
+        fs.writeFileSync(logPath, tail, 'utf8');
+      }
+    }
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${message}\n`, 'utf8');
+  } catch (_) {
+    // Logging must never crash supervisor lifecycle
+  }
+}
 
 /**
  * Probes whether a TCP port is in use on host
@@ -273,11 +304,15 @@ async function startBackend(options = {}) {
   }
 
   // Step 2: Spawn backend using resolved Node runtime
-  console.log(`[Supervisor] Launching local Express backend with ${nodeBin} (${nodeRuntime.source}) from: ${backendScript}`);
+  const startupLogPath = options.startupLogPath !== undefined ? options.startupLogPath : getDefaultStartupLogPath();
+  const launchMsg = `[Supervisor] Launching local Express backend with ${nodeBin} (${nodeRuntime.source}) from: ${backendScript} (port=${port}, mode=${isDev ? 'development' : 'production'})`;
+  console.log(launchMsg);
+  appendStartupLog(startupLogPath, launchMsg);
 
   let hasExitedPrematurely = false;
   let exitCode = null;
   let exitSignal = null;
+  let stdoutBuffer = '';
   let stderrBuffer = '';
 
   try {
@@ -296,39 +331,46 @@ async function startBackend(options = {}) {
     isBackendSpawnedByElectron = true;
   } catch (spawnErr) {
     console.error('[Supervisor] Failed to spawn backend process:', spawnErr);
+    appendStartupLog(startupLogPath, `[Supervisor] Spawn error: ${spawnErr.message}`);
     throw new Error(`Failed to launch backend process executable: ${spawnErr.message}`);
   }
 
   const spawnedPid = backendChild.pid;
   console.log(`[Supervisor] Backend process spawned (PID: ${spawnedPid})`);
+  appendStartupLog(startupLogPath, `[Supervisor] Backend process spawned (PID: ${spawnedPid})`);
 
   backendChild.stdout?.on('data', (d) => {
     const text = d.toString().trim();
-    if (text) console.log(`[Backend] ${text}`);
+    if (text) {
+      console.log(`[Backend] ${text}`);
+      stdoutBuffer = appendBoundedBuffer(stdoutBuffer, text);
+      appendStartupLog(startupLogPath, `[Backend STDOUT] ${text}`);
+    }
   });
 
   backendChild.stderr?.on('data', (d) => {
     const text = d.toString().trim();
     if (text) {
       console.error(`[Backend ERR] ${text}`);
-      stderrBuffer += text + '\n';
-      if (stderrBuffer.length > 1500) {
-        stderrBuffer = stderrBuffer.slice(-1500);
-      }
+      stderrBuffer = appendBoundedBuffer(stderrBuffer, text);
+      appendStartupLog(startupLogPath, `[Backend STDERR] ${text}`);
     }
   });
 
   backendChild.on('error', (err) => {
     console.error('[Supervisor] Backend child process error:', err);
     hasExitedPrematurely = true;
-    stderrBuffer += err.message + '\n';
+    stderrBuffer = appendBoundedBuffer(stderrBuffer, err.message);
+    appendStartupLog(startupLogPath, `[Supervisor] Child process error: ${err.message}`);
   });
 
   backendChild.on('exit', (code, sig) => {
     hasExitedPrematurely = true;
     exitCode = code;
     exitSignal = sig;
-    console.log(`[Supervisor] Backend process exited (code=${code}, signal=${sig})`);
+    const exitCodeStr = code === null || code === undefined ? 'null' : String(code);
+    console.log(`[Supervisor] Backend process exited (code=${exitCodeStr}, signal=${sig || 'none'})`);
+    appendStartupLog(startupLogPath, `[Supervisor] Backend process exited (code=${exitCodeStr}, signal=${sig || 'none'})`);
   });
 
   // Step 3: Wait until backend is confirmed healthy and verified as our spawned PID
@@ -337,7 +379,17 @@ async function startBackend(options = {}) {
 
   while (Date.now() - startTime < startupTimeoutMs) {
     if (hasExitedPrematurely) {
-      const detail = stderrBuffer.trim() || `Process exited with code ${exitCode || 0} (${exitSignal || 'none'})`;
+      const exitCodeStr = exitCode === null || exitCode === undefined ? 'null' : String(exitCode);
+      const exitSummary = `Process exited with code ${exitCodeStr} (${exitSignal || 'none'})`;
+      const trimmedErr = stderrBuffer.trim();
+      const trimmedOut = stdoutBuffer.trim();
+      let detail = exitSummary;
+      if (trimmedErr) {
+        detail = `${trimmedErr}\n${exitSummary}`;
+      } else if (trimmedOut) {
+        detail = `${exitSummary}\nRecent output:\n${trimmedOut}`;
+      }
+      appendStartupLog(startupLogPath, `[Supervisor] Early exit failure: ${exitSummary}`);
       try {
         await stopBackend(shutdownTimeoutMs);
       } catch (cleanupErr) {
@@ -348,7 +400,9 @@ async function startBackend(options = {}) {
 
     const health = await checkBackendHealth(port, spawnedPid);
     if (health.isMediblix && health.isHealthy) {
-      console.log(`[Supervisor] Backend verified ready in ${Date.now() - startTime}ms (PID: ${health.pid})`);
+      const readyMsg = `[Supervisor] Backend verified ready in ${Date.now() - startTime}ms (PID: ${health.pid})`;
+      console.log(readyMsg);
+      appendStartupLog(startupLogPath, readyMsg);
       return { port, pid: health.pid, reused: false };
     }
 
@@ -356,16 +410,24 @@ async function startBackend(options = {}) {
   }
 
   // Step 4: Handle startup timeout — stop owned child process and wait for its termination
-  console.warn(`[Supervisor] Backend readiness timed out after ${startupTimeoutMs}ms. Stopping child process...`);
+  const timeoutMsg = `[Supervisor] Backend readiness timed out after ${startupTimeoutMs}ms. Stopping child process...`;
+  console.warn(timeoutMsg);
+  appendStartupLog(startupLogPath, timeoutMsg);
   try {
     await stopBackend(shutdownTimeoutMs);
   } catch (stopErr) {
     console.error('[Supervisor] Error during timeout child cleanup:', stopErr);
   }
 
+  const trimmedErr = stderrBuffer.trim();
+  const trimmedOut = stdoutBuffer.trim();
   throw new Error(
     `The Mediblix local backend did not become ready within ${startupTimeoutMs / 1000} seconds.\n\n` +
-    (stderrBuffer ? `Last error output:\n${stderrBuffer}` : 'Please verify that SQLite and Node.js are functioning properly.')
+    (trimmedErr
+      ? `Last error output:\n${trimmedErr}`
+      : trimmedOut
+        ? `Last output:\n${trimmedOut}`
+        : `See startup log for details: ${startupLogPath || 'console'}`)
   );
 }
 
@@ -481,6 +543,7 @@ module.exports = {
   DEFAULT_STARTUP_TIMEOUT_MS,
   DEFAULT_HEALTH_POLL_INTERVAL_MS,
   DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  getDefaultStartupLogPath,
   isPortOccupied,
   checkBackendHealth,
   resolveNodeBinary,

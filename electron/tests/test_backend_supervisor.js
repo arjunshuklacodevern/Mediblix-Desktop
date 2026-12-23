@@ -19,6 +19,8 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const {
+  DEFAULT_STARTUP_TIMEOUT_MS,
+  getDefaultStartupLogPath,
   isPortOccupied,
   checkBackendHealth,
   startBackend,
@@ -292,12 +294,16 @@ async function runSupervisorTests() {
   console.log("\n[Test 9: Fast-Fail on Child Process Early Crash]");
   const failStart = Date.now();
   let earlyCaught = false;
+  const fs = require('fs');
+  const os = require('os');
+  const testLogPath = path.join(os.tmpdir(), `mbx-supervisor-test-${Date.now()}.log`);
 
   try {
     await startBackend({
       port: 5988,
       backendScript: path.join(__dirname, 'non_existent_script.js'),
-      startupTimeoutMs: 5000
+      startupTimeoutMs: 5000,
+      startupLogPath: testLogPath
     });
   } catch (err) {
     earlyCaught = true;
@@ -308,6 +314,59 @@ async function runSupervisorTests() {
   assert(earlyCaught === true, "Early child process crash was caught immediately");
   assert(failDuration < 2000, `Fast-fail completed in ${failDuration}ms (well under timeout)`);
   assert(getBackendChild() === null, "No child reference left behind on startup failure");
+
+  // ─── Test 11: Timeout Config, Stdout/Null Exit Capture & Startup Log ─
+  console.log("\n[Test 11: Supervisor Diagnostics, Exit Code Preservation & Startup Log]");
+  assert(DEFAULT_STARTUP_TIMEOUT_MS === 30000, `Default startup timeout increased to 30000ms (got ${DEFAULT_STARTUP_TIMEOUT_MS})`);
+  assert(
+    getDefaultStartupLogPath().endsWith(path.join('Mediblix', 'logs', 'backend-startup.log')),
+    `Default startup log targets Mediblix/logs/backend-startup.log (${getDefaultStartupLogPath()})`
+  );
+
+  // Child that logs to stdout and exits 0 without stderr
+  const exitZeroScript = path.join(os.tmpdir(), `mbx-exit0-${Date.now()}.js`);
+  fs.writeFileSync(exitZeroScript, 'console.log("DIAG_STDOUT_LINE"); process.exit(0);', 'utf8');
+  let exitZeroErr = null;
+  try {
+    await startBackend({
+      port: 5990,
+      backendScript: exitZeroScript,
+      startupTimeoutMs: 4000,
+      startupLogPath: testLogPath
+    });
+  } catch (err) {
+    exitZeroErr = err;
+  } finally {
+    try { fs.unlinkSync(exitZeroScript); } catch {}
+  }
+  assert(Boolean(exitZeroErr), "Captured premature exit with code 0");
+  assert(exitZeroErr.message.includes("code 0"), "Reports exit code 0 explicitly");
+  assert(exitZeroErr.message.includes("DIAG_STDOUT_LINE"), "Includes recent stdout in failure details when stderr is empty");
+
+  // Child killed by signal before readiness (exitCode === null must NOT become 0)
+  const nullExitScript = path.join(os.tmpdir(), `mbx-null-exit-${Date.now()}.js`);
+  fs.writeFileSync(nullExitScript, 'console.log("ABOUT_TO_ABORT"); process.kill(process.pid, "SIGKILL");', 'utf8');
+  let nullExitErr = null;
+  try {
+    await startBackend({
+      port: 5991,
+      backendScript: nullExitScript,
+      startupTimeoutMs: 4000,
+      startupLogPath: testLogPath
+    });
+  } catch (err) {
+    nullExitErr = err;
+  } finally {
+    try { fs.unlinkSync(nullExitScript); } catch {}
+  }
+  assert(Boolean(nullExitErr), "Captured signal-terminated premature exit");
+  assert(!nullExitErr.message.includes("Process exited with code 0"), `Preserved non-zero/null exit code instead of coercing to 0 (${nullExitErr.message})`);
+
+  assert(fs.existsSync(testLogPath), "Startup diagnostic log file was persisted on disk");
+  const logContents = fs.readFileSync(testLogPath, 'utf8');
+  assert(logContents.includes("DIAG_STDOUT_LINE"), "Startup log persisted backend stdout diagnostics");
+  assert(!logContents.includes(process.env.JWT_SECRET || "__NO_SECRET__"), "Startup log never exposes JWT_SECRET");
+  try { fs.unlinkSync(testLogPath); } catch {}
 
   // ─── Test 10: Unrelated Process Preservation ──────────────────
   console.log("\n[Test 10: Unrelated Process Preservation]");
@@ -341,6 +400,23 @@ async function runSupervisorTests() {
   assert(unrelatedServerRunning === true, "Supervisor did NOT kill or terminate unrelated foreign process");
 
   await new Promise((r) => unrelatedServer.close(r));
+
+  // ─── Test 11: Default Shutdown Timeout & Main Startup Cleanup ──
+  console.log("\n[Test 11: Default Shutdown Timeout & Main Startup Cleanup]");
+  const { DEFAULT_SHUTDOWN_TIMEOUT_MS } = require('../backend-supervisor');
+  assert(
+    Number.isInteger(DEFAULT_SHUTDOWN_TIMEOUT_MS) && DEFAULT_SHUTDOWN_TIMEOUT_MS > 0,
+    `DEFAULT_SHUTDOWN_TIMEOUT_MS is a positive integer (${DEFAULT_SHUTDOWN_TIMEOUT_MS})`
+  );
+  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  assert(
+    !/\bSHUTDOWN_TIMEOUT_MS\b/.test(mainSource),
+    "electron/main.js does not reference undefined SHUTDOWN_TIMEOUT_MS"
+  );
+  assert(
+    mainSource.includes('stopBackend(DEFAULT_SHUTDOWN_TIMEOUT_MS)'),
+    "electron/main.js passes DEFAULT_SHUTDOWN_TIMEOUT_MS to stopBackend in fatal startup handler"
+  );
 
   console.log("\n==================================================");
   console.log(` Summary: ${passed} Passed, ${failed} Failed`);

@@ -11,6 +11,17 @@
 const { getDatabase, runInTransaction, generateId, resolveOrgInternalId } = require('./baseRepository');
 const productRepository = require('./productRepository');
 const customerRepository = require('./customerRepository');
+const { round2, normalizeGstPercent, normalizeTaxType, computeLineTax, computeInvoiceTotals } = require('./gstMath');
+
+function toNullableNumber(val) {
+  return val === undefined || val === null ? null : Number(val);
+}
+
+function toNullableBool(val) {
+  if (val === 1) return true;
+  if (val === 0) return false;
+  return null;
+}
 
 function mapSaleItem(row) {
   if (!row) return null;
@@ -29,6 +40,14 @@ function mapSaleItem(row) {
     price: row.price,
     unit: row.unit || 'Tablet',
     discount: row.discount || 0,
+    gstPercent: toNullableNumber(row.gst_percent),
+    taxableAmount: toNullableNumber(row.taxable_amount),
+    gstAmount: toNullableNumber(row.gst_amount),
+    cgstAmount: toNullableNumber(row.cgst_amount),
+    sgstAmount: toNullableNumber(row.sgst_amount),
+    igstAmount: toNullableNumber(row.igst_amount),
+    lineTotal: toNullableNumber(row.line_total),
+    rateIncludesGst: toNullableBool(row.rate_includes_gst),
     returnedQuantity: row.returned_quantity || 0,
     createdAt: row.created_at
   };
@@ -51,6 +70,8 @@ function mapSale(saleRow, itemRows = [], db = null) {
       _id: r._id,
       id: r.id,
       totalRefundAmount: r.total_refund_amount,
+      refundGstAmount: toNullableNumber(r.refund_gst_amount),
+      refundTaxableAmount: toNullableNumber(r.refund_taxable_amount),
       refundMethod: r.refund_method,
       reason: r.reason,
       createdAt: r.created_at
@@ -62,6 +83,10 @@ function mapSale(saleRow, itemRows = [], db = null) {
   if (totalRefunded === 0 && itemRows.length > 0) {
     totalRefunded = itemRows.reduce((sum, row) => {
       const retQty = row.returned_quantity || 0;
+      if (retQty <= 0) return sum;
+      if (row.line_total !== undefined && row.line_total !== null && row.quantity > 0) {
+        return sum + round2((Number(row.line_total) * retQty) / row.quantity);
+      }
       const effPrice = (row.price || 0) * (1 - (row.discount || 0) / 100);
       return sum + (retQty * effPrice);
     }, 0);
@@ -91,9 +116,19 @@ function mapSale(saleRow, itemRows = [], db = null) {
     organizationId: saleRow.organization_id,
     customer: saleRow.customer_id ? customerRepository.findById(saleRow.customer_id) : { name: 'Cash Customer', mobile: 'N/A' },
     customerId: saleRow.customer_id,
+    subtotalAmount: toNullableNumber(saleRow.subtotal_amount),
+    discountAmount: toNullableNumber(saleRow.discount_amount),
+    gstAmount: toNullableNumber(saleRow.gst_amount),
+    cgstAmount: toNullableNumber(saleRow.cgst_amount),
+    sgstAmount: toNullableNumber(saleRow.sgst_amount),
+    igstAmount: toNullableNumber(saleRow.igst_amount),
+    extraCharges: toNullableNumber(saleRow.extra_charges),
+    rateIncludesGst: toNullableBool(saleRow.rate_includes_gst),
+    taxType: saleRow.tax_type || null,
+    taxAvailable: saleRow.tax_available === 1,
     totalAmount: saleRow.total_amount,
-    refundAmount: totalRefunded,
-    netAmount: Math.max(0, saleRow.total_amount - totalRefunded),
+    refundAmount: round2(totalRefunded),
+    netAmount: round2(Math.max(0, saleRow.total_amount - totalRefunded)),
     paymentMethod: saleRow.payment_method,
     invoiceNumber: saleRow.invoice_number,
     items: itemRows.map(mapSaleItem),
@@ -120,6 +155,16 @@ const saleRepository = {
     if (query.customer) {
       conditions.push('(customer_id = ? OR customer_id = (SELECT id FROM customers WHERE _id = ?))');
       params.push(String(query.customer), String(query.customer));
+    }
+
+    if (query.fromDate) {
+      conditions.push('substr(created_at, 1, 10) >= ?');
+      params.push(String(query.fromDate));
+    }
+
+    if (query.toDate) {
+      conditions.push('substr(created_at, 1, 10) <= ?');
+      params.push(String(query.toDate));
     }
 
     if (conditions.length > 0) {
@@ -168,10 +213,12 @@ const saleRepository = {
   /**
    * Executes atomic sale creation with guaranteed inventory decrement
    */
-  createSale({ orgId, customerId, items, paymentMethod, invoiceNumber }) {
+  createSale({ orgId, customerId, items, paymentMethod, invoiceNumber, rateIncludesGst = false, taxType = 'CGST_SGST', extraCharges = 0 }) {
     return runInTransaction(() => {
       const db = getDatabase();
       const orgInternalId = resolveOrgInternalId(orgId);
+      const normalizedRateIncludesGst = Boolean(rateIncludesGst);
+      const normalizedTaxType = normalizeTaxType(taxType);
 
       let custInternalId = null;
       if (customerId) {
@@ -210,8 +257,7 @@ const saleRepository = {
         }
       }
 
-      // 2. Validate all items and stock
-      let calculatedTotal = 0;
+      // 2. Validate all items, stock, and compute authoritative server-side GST
       const validatedItems = [];
 
       for (const item of items) {
@@ -237,7 +283,17 @@ const saleRepository = {
 
         const unitPrice = item.price !== undefined ? Number(item.price) : prod.price;
         const discount = Number(item.discount) || 0;
-        const lineTotal = unitPrice * qty * (1 - discount / 100);
+        const explicitGst = normalizeGstPercent(item.gstPercent, { strict: true });
+        const effectiveGst = explicitGst !== null ? explicitGst : (prod.gstPercent !== undefined && prod.gstPercent !== null ? prod.gstPercent : null);
+
+        const tax = computeLineTax({
+          unitPrice,
+          quantity: qty,
+          discount,
+          gstPercent: effectiveGst,
+          rateIncludesGst: normalizedRateIncludesGst,
+          taxType: normalizedTaxType,
+        });
 
         validatedItems.push({
           productId: prod.id,
@@ -245,26 +301,44 @@ const saleRepository = {
           price: unitPrice,
           unit: item.unit || 'Tablet',
           discount,
-          lineTotal
+          ...tax,
         });
-
-        calculatedTotal += lineTotal;
       }
+
+      const totals = computeInvoiceTotals({
+        items: validatedItems,
+        extraChargesInput: extraCharges,
+        rateIncludesGst: normalizedRateIncludesGst,
+        taxType: normalizedTaxType,
+      });
 
       // 3. Insert Sale Header
       const sale_id = generateId();
       const now = new Date().toISOString();
       const saleRes = db.prepare(`
         INSERT INTO sales (
-          _id, organization_id, customer_id, total_amount, payment_method, invoice_number, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          _id, organization_id, customer_id, total_amount, payment_method, invoice_number,
+          subtotal_amount, discount_amount, gst_amount, cgst_amount, sgst_amount, igst_amount,
+          extra_charges, rate_includes_gst, tax_type, tax_available,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         sale_id,
         orgInternalId,
         custInternalId,
-        calculatedTotal,
+        totals.totalAmount,
         paymentMethod || 'Cash',
         finalInvoice,
+        totals.subtotalAmount,
+        totals.discountAmount,
+        totals.gstAmount,
+        totals.cgstAmount,
+        totals.sgstAmount,
+        totals.igstAmount,
+        totals.extraCharges,
+        totals.rateIncludesGst,
+        totals.taxType,
+        totals.taxAvailable,
         now,
         now
       );
@@ -274,12 +348,31 @@ const saleRepository = {
       // 4. Insert Items & Decrement Stock atomically
       const insertItemStmt = db.prepare(`
         INSERT INTO sale_items (
-          _id, sale_id, product_id, quantity, price, unit, discount, returned_quantity, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+          _id, sale_id, product_id, quantity, price, unit, discount, returned_quantity,
+          gst_percent, taxable_amount, gst_amount, cgst_amount, sgst_amount, igst_amount,
+          line_total, rate_includes_gst, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       for (const vi of validatedItems) {
-        insertItemStmt.run(generateId(), insertedSaleId, vi.productId, vi.quantity, vi.price, vi.unit, vi.discount, now);
+        insertItemStmt.run(
+          generateId(),
+          insertedSaleId,
+          vi.productId,
+          vi.quantity,
+          vi.price,
+          vi.unit,
+          vi.discount,
+          vi.gstPercent,
+          vi.taxableAmount,
+          vi.gstAmount,
+          vi.cgstAmount,
+          vi.sgstAmount,
+          vi.igstAmount,
+          vi.lineTotal,
+          vi.rateIncludesGst,
+          now
+        );
         const decremented = productRepository.decrementStock(vi.productId, vi.quantity);
         if (!decremented) {
           throw new Error('Stock decrement conflict occurred mid-transaction. Rollback triggered.');
@@ -288,7 +381,7 @@ const saleRepository = {
 
       // 5. Update customer total purchases if customer exists
       if (custInternalId) {
-        db.prepare('UPDATE customers SET total_purchases = total_purchases + ? WHERE id = ?').run(calculatedTotal, custInternalId);
+        db.prepare('UPDATE customers SET total_purchases = total_purchases + ? WHERE id = ?').run(totals.totalAmount, custInternalId);
       }
 
       return this.findById(insertedSaleId, orgInternalId);
@@ -351,18 +444,45 @@ const saleRepository = {
           throw err;
         }
 
-        const effPrice = lineItem.price * (1 - (lineItem.discount || 0) / 100);
-        const itemRefund = qty * effPrice;
-        totalRefund += itemRefund;
+        const ratio = lineItem.quantity > 0 ? qty / lineItem.quantity : 0;
+        let itemRefund;
+        let itemRefundGst = null;
+        let itemRefundTaxable = null;
+
+        if (lineItem.lineTotal !== null && lineItem.lineTotal !== undefined) {
+          itemRefund = round2(lineItem.lineTotal * ratio);
+          if (lineItem.gstAmount !== null && lineItem.gstAmount !== undefined) {
+            itemRefundGst = round2(lineItem.gstAmount * ratio);
+          }
+          if (lineItem.taxableAmount !== null && lineItem.taxableAmount !== undefined) {
+            itemRefundTaxable = round2(lineItem.taxableAmount * ratio);
+          }
+        } else {
+          const effPrice = lineItem.price * (1 - (lineItem.discount || 0) / 100);
+          itemRefund = round2(qty * effPrice);
+        }
+        totalRefund = round2(totalRefund + itemRefund);
 
         validatedReturnItems.push({
           lineItem,
           qty,
           unitPrice: lineItem.price,
           discount: lineItem.discount || 0,
-          refundAmount: itemRefund
+          refundAmount: itemRefund,
+          refundGstAmount: itemRefundGst,
+          refundTaxableAmount: itemRefundTaxable,
         });
       }
+
+      const hasAllRefundTax =
+        validatedReturnItems.length > 0 &&
+        validatedReturnItems.every((v) => v.refundGstAmount !== null && v.refundTaxableAmount !== null);
+      const totalRefundGst = hasAllRefundTax
+        ? round2(validatedReturnItems.reduce((sum, v) => sum + v.refundGstAmount, 0))
+        : null;
+      const totalRefundTaxable = hasAllRefundTax
+        ? round2(validatedReturnItems.reduce((sum, v) => sum + v.refundTaxableAmount, 0))
+        : null;
 
       const now = new Date().toISOString();
       const returnRecordId = generateId();
@@ -370,14 +490,17 @@ const saleRepository = {
       // 1. Insert into sale_returns audit table
       const retInsert = db.prepare(`
         INSERT INTO sale_returns (
-          _id, sale_id, organization_id, customer_id, total_refund_amount, refund_method, reason, sync_status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+          _id, sale_id, organization_id, customer_id, total_refund_amount,
+          refund_gst_amount, refund_taxable_amount, refund_method, reason, sync_status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
       `).run(
         returnRecordId,
         sale.id,
         orgInternalId,
         sale.customerId || null,
         totalRefund,
+        totalRefundGst,
+        totalRefundTaxable,
         refundMethod || sale.paymentMethod || 'Cash',
         reason || 'Customer return',
         now
@@ -440,7 +563,7 @@ const saleRepository = {
   /**
    * Modifies an existing invoice with full financial audit log & inventory reconciliation
    */
-  modifyInvoice({ saleId, paymentMethod, items, reason, orgId }) {
+  modifyInvoice({ saleId, paymentMethod, items, reason, orgId, rateIncludesGst, taxType }) {
     return runInTransaction(() => {
       const db = getDatabase();
       const orgInternalId = resolveOrgInternalId(orgId);
@@ -457,8 +580,11 @@ const saleRepository = {
         throw err;
       }
 
-      // 1. Validate updated items and compute diffs
-      let newCalculatedTotal = 0;
+      const effectiveRateIncludesGst =
+        rateIncludesGst !== undefined ? Boolean(rateIncludesGst) : Boolean(sale.rateIncludesGst);
+      const effectiveTaxType = normalizeTaxType(taxType !== undefined ? taxType : sale.taxType);
+
+      // 1. Validate updated items and compute diffs + recomputed tax
       const validatedNewItems = [];
       const itemDiffs = [];
 
@@ -518,8 +644,19 @@ const saleRepository = {
           }
         }
 
-        const lineTotal = newPrice * newQty * (1 - newDiscount / 100);
-        newCalculatedTotal += lineTotal;
+        const effectiveGst =
+          item.gstPercent !== undefined
+            ? normalizeGstPercent(item.gstPercent, { strict: true })
+            : lineItem.gstPercent;
+
+        const tax = computeLineTax({
+          unitPrice: newPrice,
+          quantity: newQty,
+          discount: newDiscount,
+          gstPercent: effectiveGst,
+          rateIncludesGst: effectiveRateIncludesGst,
+          taxType: effectiveTaxType,
+        });
 
         validatedNewItems.push({
           lineItem,
@@ -527,7 +664,7 @@ const saleRepository = {
           newPrice,
           newDiscount,
           deltaQty,
-          lineTotal
+          ...tax,
         });
 
         itemDiffs.push({
@@ -541,6 +678,13 @@ const saleRepository = {
           newDiscount
         });
       }
+
+      const totals = computeInvoiceTotals({
+        items: validatedNewItems,
+        extraChargesInput: sale.extraCharges || 0,
+        rateIncludesGst: effectiveRateIncludesGst,
+        taxType: effectiveTaxType,
+      });
 
       const now = new Date().toISOString();
       const previousTotal = sale.totalAmount;
@@ -557,7 +701,7 @@ const saleRepository = {
         sale.id,
         orgInternalId,
         previousTotal,
-        newCalculatedTotal,
+        totals.totalAmount,
         previousPayment,
         newPayment,
         reason || 'Administrative correction',
@@ -568,12 +712,28 @@ const saleRepository = {
       // 3. Update line items and adjust inventory stock
       const updateLineStmt = db.prepare(`
         UPDATE sale_items
-        SET quantity = ?, price = ?, discount = ?
+        SET quantity = ?, price = ?, discount = ?,
+            gst_percent = ?, taxable_amount = ?, gst_amount = ?,
+            cgst_amount = ?, sgst_amount = ?, igst_amount = ?,
+            line_total = ?, rate_includes_gst = ?
         WHERE id = ?
       `);
 
       for (const vi of validatedNewItems) {
-        updateLineStmt.run(vi.newQty, vi.newPrice, vi.newDiscount, vi.lineItem.id);
+        updateLineStmt.run(
+          vi.newQty,
+          vi.newPrice,
+          vi.newDiscount,
+          vi.gstPercent,
+          vi.taxableAmount,
+          vi.gstAmount,
+          vi.cgstAmount,
+          vi.sgstAmount,
+          vi.igstAmount,
+          vi.lineTotal,
+          vi.rateIncludesGst,
+          vi.lineItem.id
+        );
 
         if (vi.deltaQty > 0) {
           productRepository.decrementStock(vi.lineItem.product.id, vi.deltaQty);
@@ -585,13 +745,31 @@ const saleRepository = {
       // 4. Update sales header
       db.prepare(`
         UPDATE sales
-        SET total_amount = ?, payment_method = ?, sync_status = 'pending', updated_at = ?
+        SET total_amount = ?, payment_method = ?,
+            subtotal_amount = ?, discount_amount = ?, gst_amount = ?,
+            cgst_amount = ?, sgst_amount = ?, igst_amount = ?,
+            rate_includes_gst = ?, tax_type = ?, tax_available = ?,
+            sync_status = 'pending', updated_at = ?
         WHERE id = ?
-      `).run(newCalculatedTotal, newPayment, now, sale.id);
+      `).run(
+        totals.totalAmount,
+        newPayment,
+        totals.subtotalAmount,
+        totals.discountAmount,
+        totals.gstAmount,
+        totals.cgstAmount,
+        totals.sgstAmount,
+        totals.igstAmount,
+        totals.rateIncludesGst,
+        totals.taxType,
+        totals.taxAvailable,
+        now,
+        sale.id
+      );
 
       // 5. Update customer total purchases delta
       if (sale.customerId) {
-        const netDifference = newCalculatedTotal - previousTotal;
+        const netDifference = totals.totalAmount - previousTotal;
         db.prepare(`
           UPDATE customers
           SET total_purchases = MAX(0, total_purchases + ?), updated_at = ?

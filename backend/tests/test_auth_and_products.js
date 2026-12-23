@@ -138,6 +138,16 @@ async function runTests() {
     });
     assert(staffUser && staffUser._id, "Created staff user in SQLite");
 
+    const superAdminUser = userRepository.create({
+      name: "Super Admin",
+      email: process.env.ADMIN_EMAIL,
+      password: process.env.ADMIN_PASSWORD,
+      role: "superadmin",
+      isAdmin: true,
+      organization: defaultOrg._id,
+    });
+    assert(superAdminUser && superAdminUser.role === "superadmin", "Seeded superadmin test user in SQLite");
+
     // ------------------------------------------------------------------
     // TEST 1: Staff login with invalid password returns 401
     // ------------------------------------------------------------------

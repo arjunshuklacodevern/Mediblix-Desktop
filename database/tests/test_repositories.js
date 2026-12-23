@@ -53,9 +53,14 @@ async function runRepositoryTests() {
     // 2. User Repository
     console.log('\n[TEST 2] Testing userRepository...');
     const adminEmail = (process.env.ADMIN_EMAIL || 'admin@mediblix.local').toLowerCase().trim();
+    userRepository.setupInitialManager({
+      name: 'Pharmacy Manager',
+      email: adminEmail,
+      password: 'ManagerPassword123!'
+    });
     const adminUser = userRepository.findByEmail(adminEmail);
-    assert(adminUser && adminUser.isAdmin, 'Superadmin retrieval failed');
-    console.log('  ✓ findByEmail retrieved admin:', adminUser.email);
+    assert(adminUser && adminUser.isAdmin && adminUser.role === 'org_admin', 'Initial org_admin retrieval failed');
+    console.log('  ✓ findByEmail retrieved manager:', adminUser.email);
 
     const staffUser = userRepository.create({
       name: 'Pharmacist John',

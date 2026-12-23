@@ -138,6 +138,16 @@ async function runTests() {
     });
     const staffToken = (await staffLoginRes.json()).token;
 
+    // Super Admin fixture in isolated SQLite DB
+    userRepository.create({
+      name: "Super Admin",
+      email: "superadmin@mediblix.local",
+      password: "MasterAdminPassword2026!",
+      role: "superadmin",
+      isAdmin: true,
+      organization: defaultOrg._id,
+    });
+
     // Log in Super Admin
     const adminLoginRes = await fetch(`${baseUrl}/api/admin/login`, {
       method: "POST",

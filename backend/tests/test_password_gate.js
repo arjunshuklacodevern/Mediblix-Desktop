@@ -22,7 +22,7 @@ const require = createRequire(import.meta.url);
 
 const { initDatabase, closeDatabase } = require("../../database/db.js");
 const userRepository = require("../../database/repositories/userRepository.js");
-const { readProtectedCredentials, getManagerCredentialsPath } = require("../../database/credentials.js");
+const organizationRepository = require("../../database/repositories/organizationRepository.js");
 
 function assert(condition, message) {
   if (!condition) {
@@ -37,14 +37,19 @@ async function runPasswordGateTest() {
   const testDb = path.join(tempDir, "gate_test.db");
 
   try {
-    const db = initDatabase(testDb);
-    const manager = userRepository.findByEmail("manager@mediblix.local");
+    initDatabase(testDb);
+    const defaultOrg = organizationRepository.findByCode("DEFAULT");
+    const initialTempPassword = "TempLegacyPassword2026";
+    const manager = userRepository.create({
+      organization: defaultOrg._id,
+      name: "Pharmacy Manager",
+      email: "manager@mediblix.local",
+      password: initialTempPassword,
+      role: "org_admin",
+      isAdmin: true,
+      mustChangePassword: true,
+    });
     assert(manager && manager.mustChangePassword === true, "Manager must have mustChangePassword = true");
-
-    // Read the decrypted initial temporary password
-    const credPath = getManagerCredentialsPath(tempDir);
-    const credPkg = readProtectedCredentials(credPath);
-    const initialTempPassword = credPkg.password;
 
     const jwtSecret = process.env.JWT_SECRET;
     const token = jwt.sign(

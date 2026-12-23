@@ -3,6 +3,7 @@
  */
 
 const { getDatabase, generateId, resolveOrgInternalId, recordTombstone } = require('./baseRepository');
+const { normalizeGstPercent } = require('./gstMath');
 
 function computeStatus(quantity) {
   const qty = Number(quantity) || 0;
@@ -37,6 +38,7 @@ function mapRow(row) {
     rackLocation: row.rack_location,
     description: row.description,
     unit: row.unit,
+    gstPercent: row.gst_percent !== undefined && row.gst_percent !== null ? row.gst_percent : null,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -116,8 +118,8 @@ const productRepository = {
         _id, organization_id, name, sku, category, quantity, price, status,
         expiry_date, mfg_date, hsn, packaging, tablets_per_strip, batch_number,
         manufacturer, mrp, cost_price, min_stock, rack_location, description, unit,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        gst_percent, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       _id,
       orgInternalId,
@@ -140,6 +142,7 @@ const productRepository = {
       data.rackLocation || null,
       data.description || null,
       data.unit || 'Tablet',
+      normalizeGstPercent(data.gstPercent, { strict: true }),
       now,
       now
     );
@@ -156,6 +159,11 @@ const productRepository = {
     const status = data.status || computeStatus(quantity);
     const now = new Date().toISOString();
 
+    const hasGstUpdate = data.gstPercent !== undefined;
+    const nextGstPercent = hasGstUpdate
+      ? normalizeGstPercent(data.gstPercent, { strict: true })
+      : existing.gstPercent;
+
     db.prepare(`
       UPDATE products SET
         name = COALESCE(?, name),
@@ -169,6 +177,7 @@ const productRepository = {
         hsn = COALESCE(?, hsn),
         packaging = COALESCE(?, packaging),
         tablets_per_strip = COALESCE(?, tablets_per_strip),
+        gst_percent = ?,
         sync_status = 'pending',
         updated_at = ?
       WHERE _id = ? OR id = ?
@@ -184,6 +193,7 @@ const productRepository = {
       data.hsn !== undefined ? data.hsn : null,
       data.packaging !== undefined ? data.packaging : null,
       data.tabletsPerStrip !== undefined ? Number(data.tabletsPerStrip) : null,
+      nextGstPercent,
       now,
       String(idOrIdStr),
       String(idOrIdStr)

@@ -51,6 +51,7 @@ const createProduct = async (req, res) => {
     hsn,
     packaging,
     tabletsPerStrip,
+    gstPercent,
   } = req.body;
 
   try {
@@ -79,6 +80,7 @@ const createProduct = async (req, res) => {
       hsn,
       packaging,
       tabletsPerStrip,
+      gstPercent,
     });
 
     if (product) {
@@ -128,7 +130,12 @@ const updateProduct = async (req, res) => {
       }
     }
 
-    const updatedProduct = productRepository.update(req.params.id, req.body);
+    const updatePayload = { ...req.body };
+    if (!Object.prototype.hasOwnProperty.call(req.body, "gstPercent")) {
+      delete updatePayload.gstPercent;
+    }
+
+    const updatedProduct = productRepository.update(req.params.id, updatePayload);
     res.json(updatedProduct);
   } catch (error) {
     res.status(error.statusCode || 500).json({ message: error.message });

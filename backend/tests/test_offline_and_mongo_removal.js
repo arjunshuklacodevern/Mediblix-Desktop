@@ -221,6 +221,16 @@ async function runTests() {
     // ─── Group 3: Offline Authentication & Sessions ────────────
     console.log("\n[Group 3: Offline Authentication]");
 
+    // Seed Super Admin fixture in isolated SQLite DB for admin login test
+    userRepository.create({
+      organizationId: defaultOrg.id,
+      name: "Offline Super Admin",
+      email: "admin@mediblix.local",
+      password: "OfflineMasterPassword2026!",
+      role: "superadmin",
+      isAdmin: true
+    });
+
     // Login as Super Admin
     const adminLoginRes = await makeRequest(server, "POST", "/api/admin/login", {}, {
       email: "admin@mediblix.local",

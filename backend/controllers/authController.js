@@ -235,4 +235,97 @@ const changeInitialPassword = asyncHandler(async (req, res) => {
   });
 });
 
-export { authUser, logoutUser, getMe, changeInitialPassword };
+const getSetupStatus = asyncHandler(async (req, res) => {
+  res.json({
+    needsSetup: userRepository.isSetupRequired(),
+  });
+});
+
+const setupInitialManager = asyncHandler(async (req, res) => {
+  const { name, email, password, confirmPassword } = req.body || {};
+
+  if (!name || typeof name !== "string" || name.trim().length < 2) {
+    return res.status(400).json({
+      message: "Manager name must be at least 2 characters long.",
+    });
+  }
+
+  const normalizedEmail = typeof email === "string" ? email.toLowerCase().trim() : "";
+  if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    return res.status(400).json({
+      message: "A valid email address is required.",
+    });
+  }
+
+  if (
+    !password ||
+    typeof password !== "string" ||
+    password.length < 8 ||
+    !/^(?=.*[a-zA-Z])(?=.*\d)/.test(password)
+  ) {
+    return res.status(400).json({
+      message: "Password must be at least 8 characters long and contain both letters and numbers.",
+    });
+  }
+
+  if (password !== confirmPassword) {
+    return res.status(400).json({
+      message: "Passwords do not match.",
+    });
+  }
+
+  const rawUa = req.headers["user-agent"] || "";
+  const clientIp =
+    req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
+    req.socket?.remoteAddress ||
+    req.ip ||
+    "Unknown IP";
+  const deviceName = parseDeviceName(rawUa);
+  const sessionKey = crypto.randomBytes(24).toString("hex");
+  const activeDeviceInfo = {
+    deviceName,
+    ip: clientIp,
+    userAgent: rawUa,
+    loggedInAt: new Date().toISOString(),
+    lastActiveAt: new Date().toISOString(),
+  };
+  const setupLog = {
+    attemptedAt: new Date().toISOString(),
+    ip: clientIp,
+    userAgent: rawUa,
+    deviceName,
+    status: "Success",
+    details: "Initial Pharmacy Manager account created during first-run setup",
+  };
+
+  try {
+    const manager = userRepository.setupInitialManager({
+      name: name.trim(),
+      email: normalizedEmail,
+      password,
+      sessionKey,
+      activeDeviceInfo,
+      logEntry: setupLog,
+    });
+
+    return res.status(201).json({
+      message: "Manager account created successfully.",
+      _id: manager._id,
+      name: manager.name,
+      email: manager.email,
+      role: manager.role,
+      isAdmin: manager.isAdmin,
+      mustChangePassword: Boolean(manager.mustChangePassword),
+      organization: manager.organization || null,
+      token: generateToken(manager._id, manager.sessionVersion || 1),
+      sessionKey,
+      activeDevice: activeDeviceInfo,
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      message: err.message || "Failed to create initial Manager account.",
+    });
+  }
+});
+
+export { authUser, logoutUser, getMe, changeInitialPassword, getSetupStatus, setupInitialManager };

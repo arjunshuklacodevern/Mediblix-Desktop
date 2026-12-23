@@ -43,6 +43,8 @@ const { userRepository, organizationRepository } = repositories;
 const { default: app } = await import("../index.js");
 const aiProvider = (await import("../services/aiProvider.js")).default;
 const documentProcessor = (await import("../services/documentProcessor.js")).default;
+const offlineInvoiceParser = (await import("../services/offlineInvoiceParser.js")).default;
+const { AI_ERROR, AIError } = await import("../services/aiErrors.js");
 
 let passed = 0;
 let failed = 0;
@@ -426,6 +428,47 @@ async function run() {
     } finally {
       stub.restore();
     }
+  }
+
+  // 10. OCR unavailable fallback on PDFs with and without extracted text
+  console.log("\n[10] OCR unavailable fallback behavior on PDFs");
+  {
+    const failingOcrRunner = async () => {
+      throw new AIError(AI_ERROR.LOCAL_UNAVAILABLE, "Offline OCR unavailable");
+    };
+
+    // 10a. Non-empty but insufficient extracted PDF text -> AI_INVALID_OUTPUT (422, canManualEdit)
+    let insufficientErr = null;
+    try {
+      await offlineInvoiceParser.parseInvoiceOffline(
+        [{ kind: "pdf", mimeType: "application/pdf", buffer: unreadablePdf }],
+        { ocrRunner: failingOcrRunner }
+      );
+    } catch (err) {
+      insufficientErr = err;
+    }
+    assert(
+      insufficientErr?.code === AI_ERROR.INVALID_OUTPUT.code &&
+        insufficientErr?.statusCode === 422 &&
+        insufficientErr?.details?.canManualEdit === true,
+      "OCR unavailable with non-empty insufficient PDF text returns AI_INVALID_OUTPUT (422) with canManualEdit"
+    );
+
+    // 10b. Empty extracted PDF text -> preserves AI_LOCAL_UNAVAILABLE
+    const blankPdf = await buildPdf([]);
+    let emptyErr = null;
+    try {
+      await offlineInvoiceParser.parseInvoiceOffline(
+        [{ kind: "pdf", mimeType: "application/pdf", buffer: blankPdf }],
+        { ocrRunner: failingOcrRunner }
+      );
+    } catch (err) {
+      emptyErr = err;
+    }
+    assert(
+      emptyErr?.code === AI_ERROR.LOCAL_UNAVAILABLE.code,
+      "OCR unavailable with empty extracted PDF text preserves AI_LOCAL_UNAVAILABLE"
+    );
   }
 }
 

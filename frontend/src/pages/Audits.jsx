@@ -38,6 +38,7 @@ import {
   downloadExcelReport,
   downloadCSVReport,
 } from '../utils/reportGenerator';
+import { calculateInvoiceTax, summarizeInvoiceTaxes } from '../utils/gstReporting';
 
 const Audits = () => {
   const navigate = useNavigate();
@@ -244,20 +245,13 @@ const Audits = () => {
     }
   };
 
-  const calculateGSTStats = () => {
-    let totalSalesVal = 0;
-    let totalGSTVal = 0;
-    let totalInvoices = dataset.sales.length;
-
-    dataset.sales.forEach(sale => {
-      totalSalesVal += (sale.totalAmount || 0);
-      totalGSTVal += (sale.taxAmount || ((sale.totalAmount || 0) * 0.12));
-    });
-
-    return { totalSalesVal, totalGSTVal, totalInvoices };
+  const gstSummary = summarizeInvoiceTaxes(dataset.sales);
+  const gstStats = {
+    totalSalesVal: gstSummary.grandTotal,
+    totalGSTVal: gstSummary.netGst,
+    totalInvoices: gstSummary.invoiceCount,
+    unknownTaxInvoices: gstSummary.unknownTaxInvoices,
   };
-
-  const gstStats = calculateGSTStats();
 
   const lowStockItems = dataset.products.filter(p => (p.quantity || 0) <= 15);
 
@@ -528,10 +522,13 @@ const Audits = () => {
                 </h3>
 
                 <div className="space-y-4">
-                  <div className="p-4 bg-emerald-50/50 rounded-xl border border-emerald-100">
-                    <span className="text-xs font-semibold text-emerald-800 block">Total GST Collected</span>
-                    <span className="text-xl font-bold text-emerald-950">₹{gstStats.totalGSTVal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
-                    <span className="text-[10px] text-emerald-700 block mt-0.5">Calculated across {gstStats.totalInvoices} sales invoices</span>
+                  <div className="p-4 bg-emerald-500/10 rounded-xl border border-emerald-500/20">
+                    <span className="text-xs font-semibold text-emerald-500 block">Recorded GST (After Returns)</span>
+                    <span className="text-xl font-bold text-[var(--text-primary)]">₹{gstStats.totalGSTVal.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                    <span className="text-[10px] text-[var(--text-secondary)] block mt-0.5">
+                      {gstSummary.availableTaxInvoices} of {gstStats.totalInvoices} invoices with saved GST
+                      {gstStats.unknownTaxInvoices > 0 ? ` (${gstStats.unknownTaxInvoices} unavailable)` : ''}
+                    </span>
                   </div>
 
                   <div className="p-4 bg-blue-50/50 rounded-xl border border-blue-100">
@@ -719,27 +716,40 @@ const Audits = () => {
         {/* TAB 3: GST & TAX AUDIT LOGS */}
         {activeTab === 'gst-compliance' && (
           <div className="space-y-6">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            {gstSummary.unknownTaxInvoices > 0 && (
+              <div className="p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-xl text-xs font-semibold text-amber-500 flex items-center gap-2">
+                <AlertTriangle size={15} className="shrink-0" />
+                <span>
+                  {gstSummary.unknownTaxInvoices} legacy or unconfigured {gstSummary.unknownTaxInvoices === 1 ? 'invoice lacks' : 'invoices lack'} saved GST metadata and {gstSummary.unknownTaxInvoices === 1 ? 'is' : 'are'} shown as &quot;Unavailable&quot; instead of estimating a flat rate.
+                </span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
               <div className="p-5 bg-[var(--bg-card)] rounded-2xl border border-[var(--border-soft)]">
-                <span className="text-xs font-bold text-gray-500 uppercase block mb-1">Total Sales Tax Base</span>
-                <span className="text-2xl font-extrabold text-[var(--text-primary)]">₹{gstStats.totalSalesVal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+                <span className="text-xs font-bold text-[var(--text-secondary)] uppercase block mb-1">Recorded Taxable Base</span>
+                <span className="text-2xl font-extrabold text-[var(--text-primary)]">₹{gstSummary.taxableTotal.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
               </div>
               <div className="p-5 bg-[var(--bg-card)] rounded-2xl border border-[var(--border-soft)]">
-                <span className="text-xs font-bold text-emerald-700 uppercase block mb-1">Estimated GST Collected (CGST + SGST)</span>
-                <span className="text-2xl font-extrabold text-emerald-700">₹{gstStats.totalGSTVal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+                <span className="text-xs font-bold text-emerald-500 uppercase block mb-1">Recorded GST (After Returns)</span>
+                <span className="text-2xl font-extrabold text-emerald-500">₹{gstSummary.netGst.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
               </div>
               <div className="p-5 bg-[var(--bg-card)] rounded-2xl border border-[var(--border-soft)]">
-                <span className="text-xs font-bold text-purple-700 uppercase block mb-1">Statutory Invoice Count</span>
-                <span className="text-2xl font-extrabold text-purple-700">{gstStats.totalInvoices} Invoices</span>
+                <span className="text-xs font-bold text-red-500 uppercase block mb-1">Total Refunds</span>
+                <span className="text-2xl font-extrabold text-red-500">₹{gstSummary.refundAmount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+              </div>
+              <div className="p-5 bg-[var(--bg-card)] rounded-2xl border border-[var(--border-soft)]">
+                <span className="text-xs font-bold text-purple-500 uppercase block mb-1">Statutory Invoice Count</span>
+                <span className="text-2xl font-extrabold text-purple-500">{gstSummary.invoiceCount} Invoices</span>
               </div>
             </div>
 
             <div className="bg-[var(--bg-card)] rounded-2xl p-6 border border-[var(--border-soft)] shadow-xs">
               <div className="flex items-center justify-between mb-4">
                 <h3 className="font-bold text-lg text-[var(--text-primary)]">Invoices GST Audit Log</h3>
-                <button 
+                <button
                   onClick={() => handleGenerateReport('gst_tax', 'PDF')}
-                  className="px-3 py-1.5 bg-emerald-600 text-white rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  className="px-3 py-1.5 bg-[var(--accent)] hover:opacity-90 text-white rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
                 >
                   <Download size={14} /> Export GST Statement
                 </button>
@@ -747,41 +757,54 @@ const Audits = () => {
 
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="bg-gray-100 text-gray-700 font-bold uppercase border-b border-gray-200">
+                  <thead className="bg-[var(--bg-card-subtle)] text-[var(--text-secondary)] font-bold uppercase border-b border-[var(--border-soft)] whitespace-nowrap">
                     <tr>
                       <th className="p-3">Date</th>
                       <th className="p-3">Invoice No</th>
-                      <th className="p-3">Payment Method</th>
-                      <th className="p-3">Gross Amount</th>
-                      <th className="p-3">Taxable Value</th>
-                      <th className="p-3">CGST (6%)</th>
-                      <th className="p-3">SGST (6%)</th>
-                      <th className="p-3">Total GST</th>
+                      <th className="p-3">Payment</th>
+                      <th className="p-3">Tax Type</th>
+                      <th className="p-3 text-right">Gross Amount</th>
+                      <th className="p-3 text-right">Taxable Value</th>
+                      <th className="p-3 text-right">CGST</th>
+                      <th className="p-3 text-right">SGST</th>
+                      <th className="p-3 text-right">IGST</th>
+                      <th className="p-3 text-right">Total GST</th>
+                      <th className="p-3 text-right">Refund</th>
+                      <th className="p-3 text-right">Net GST</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-200">
+                  <tbody className="divide-y divide-[var(--border-soft)]">
                     {dataset.sales.length === 0 ? (
                       <tr>
-                        <td colSpan="8" className="p-4 text-center text-gray-400">No sales transactions logged.</td>
+                        <td colSpan="12" className="p-4 text-center text-[var(--text-muted)]">No sales transactions logged.</td>
                       </tr>
                     ) : (
-                      dataset.sales.slice(0, 15).map((sale, i) => {
-                        const total = sale.totalAmount || 0;
-                        const gst = sale.taxAmount || (total * 0.12);
-                        const cgst = gst / 2;
-                        const sgst = gst / 2;
-                        const taxable = total - gst;
-
+                      dataset.sales.map((sale, i) => {
+                        const tax = calculateInvoiceTax(sale);
                         return (
-                          <tr key={i} className="hover:bg-gray-50 font-medium">
-                            <td className="p-3">{new Date(sale.createdAt || Date.now()).toLocaleDateString('en-IN')}</td>
-                            <td className="p-3 font-bold text-gray-900">{sale.invoiceNumber || `INV-${i+1001}`}</td>
-                            <td className="p-3">{sale.paymentMethod || 'Cash'}</td>
-                            <td className="p-3 font-bold">₹{total.toFixed(2)}</td>
-                            <td className="p-3 text-gray-600">₹{taxable.toFixed(2)}</td>
-                            <td className="p-3 text-emerald-600">₹{cgst.toFixed(2)}</td>
-                            <td className="p-3 text-emerald-600">₹{sgst.toFixed(2)}</td>
-                            <td className="p-3 font-bold text-emerald-700">₹{gst.toFixed(2)}</td>
+                          <tr key={sale._id || i} className="hover:bg-[var(--bg-card-subtle)] font-medium whitespace-nowrap">
+                            <td className="p-3 text-[var(--text-secondary)]">{sale.createdAt ? new Date(sale.createdAt).toLocaleDateString('en-IN') : 'N/A'}</td>
+                            <td className="p-3 font-bold text-[var(--text-primary)]">{sale.invoiceNumber || `INV-${i + 1001}`}</td>
+                            <td className="p-3 text-[var(--text-secondary)]">{sale.paymentMethod || 'Cash'}</td>
+                            <td className="p-3">
+                              {tax.available ? (
+                                <span className="px-2 py-0.5 bg-emerald-500/15 text-emerald-500 rounded text-[10px] font-bold">
+                                  {tax.taxType === 'IGST' ? 'IGST' : 'CGST/SGST'}
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 bg-amber-500/15 text-amber-500 rounded text-[10px] font-bold">
+                                  Unavailable
+                                </span>
+                              )}
+                            </td>
+                            <td className="p-3 text-right font-bold text-[var(--text-primary)]">₹{tax.grandTotal.toFixed(2)}</td>
+                            <td className="p-3 text-right text-[var(--text-secondary)]">{tax.available ? `₹${tax.taxableValue.toFixed(2)}` : 'Unavailable'}</td>
+                            <td className="p-3 text-right text-emerald-500">{tax.available ? `₹${tax.cgst.toFixed(2)}` : 'Unavailable'}</td>
+                            <td className="p-3 text-right text-emerald-500">{tax.available ? `₹${tax.sgst.toFixed(2)}` : 'Unavailable'}</td>
+                            <td className="p-3 text-right text-emerald-500">{tax.available ? `₹${tax.igst.toFixed(2)}` : 'Unavailable'}</td>
+                            <td className="p-3 text-right font-bold text-emerald-500">{tax.available ? `₹${tax.totalGst.toFixed(2)}` : 'Unavailable'}</td>
+                            <td className="p-3 text-right text-red-500">₹{tax.refundAmount.toFixed(2)}</td>
+                            <td className="p-3 text-right font-bold text-emerald-500">{tax.available ? `₹${tax.netGst.toFixed(2)}` : 'Unavailable'}</td>
                           </tr>
                         );
                       })

@@ -1,8 +1,16 @@
-import ExcelJS from "exceljs";
 import repositories from "../../database/repositories/index.js";
 import { getTenantContext } from "../utils/tenantHelper.js";
 
 const { importHistoryRepository, productRepository, runInTransaction } = repositories;
+
+let cachedExcelJS = null;
+async function getExcelJS() {
+  if (!cachedExcelJS) {
+    const mod = await import("exceljs");
+    cachedExcelJS = mod.default || mod;
+  }
+  return cachedExcelJS;
+}
 
 const getImportHistory = async (req, res) => {
   try {
@@ -133,6 +141,7 @@ const exportImportHistory = async (req, res) => {
       return res.status(404).json({ message: "Import record not found" });
     }
 
+    const ExcelJS = await getExcelJS();
     const workbook = new ExcelJS.Workbook();
     workbook.creator = "Mediblix Desktop";
     workbook.created = new Date();

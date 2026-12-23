@@ -15,6 +15,7 @@ const { spawn } = require('child_process');
 
 const {
   DEFAULT_PORT,
+  DEFAULT_SHUTDOWN_TIMEOUT_MS,
   startBackend: supervisorStartBackend,
   stopBackend: supervisorStopBackend,
   checkBackendHealth,
@@ -26,21 +27,12 @@ const {
 const dbPaths = app.isPackaged
   ? require(path.join(process.resourcesPath, 'database', 'paths.js'))
   : require('../database/paths');
-const { getCanonicalDbPath, getInitialCredentialsPath } = dbPaths;
-const dbCredentials = app.isPackaged
-  ? require(path.join(process.resourcesPath, 'database', 'credentials.js'))
-  : require('../database/credentials');
-const { getManagerCredentialsPath, readProtectedCredentials } = dbCredentials;
+const { getCanonicalDbPath } = dbPaths;
 const { createLocalAISupervisor } = require('./local-ai-supervisor');
 const { createAIControlServer } = require('./ai-control-server');
 const { getHardwareProfile } = require('./hardware-profile');
 const { resolveTier } = require('./ai-catalog');
-const {
-  parseCredentials,
-  shouldNotify,
-  archiveCredentialsFile
-} = require('./first-run-notice');
-const { openSafeExternalUrl } = require('./external-url');
+const { openSafeExternalUrl, isTrustedNavigationUrl } = require('./external-url');
 
 // Device authentication and enrollment service
 const deviceAuthModule = app.isPackaged
@@ -369,83 +361,6 @@ function setupIPC() {
   });
 }
 
-let firstRunNoticeHandled = false;
-
-/**
- * Shows the initial-administrator credentials exactly once, and only when the
- * running backend process actually provisioned the superadmin.
- *
- * Ordinary launches, backend restarts, health polling and dialog dismissal can
- * never replay it: the provisioning flag is per-backend-process, an in-memory
- * guard covers the current app run, and the file is archived after display.
- */
-async function notifyFirstRunCredentials() {
-  try {
-    if (firstRunNoticeHandled) return;
-
-    const health = await checkBackendHealth(Number(process.env.PORT) || DEFAULT_PORT, null);
-    if (!health.isHealthy || !health.provisionedAdmin) return;
-
-    let credentials = null;
-    let credPath = null;
-
-    // 1. Retrieve through DPAPI from protected manager credentials file
-    const managerCredPath = getManagerCredentialsPath();
-    if (fs.existsSync(managerCredPath)) {
-      try {
-        const pkg = readProtectedCredentials(managerCredPath);
-        if (pkg && pkg.email && pkg.password) {
-          credentials = { email: pkg.email, password: pkg.password };
-          credPath = managerCredPath;
-        }
-      } catch (dpapiErr) {
-        console.error('[Electron] Failed to read protected manager credentials via DPAPI:', dpapiErr.message);
-      }
-    }
-
-    // 2. Legacy plaintext fallback if present from prior versions
-    if (!credentials) {
-      const legacyCredPath = getInitialCredentialsPath();
-      if (fs.existsSync(legacyCredPath)) {
-        credentials = parseCredentials(fs.readFileSync(legacyCredPath, 'utf8'));
-        credPath = legacyCredPath;
-      }
-    }
-
-    if (!shouldNotify({ provisionedAdmin: true, credentials, alreadyHandled: firstRunNoticeHandled })) {
-      return;
-    }
-
-    // Display initial Pharmacy Manager credentials strictly through native modal dialog
-    dialog.showMessageBoxSync({
-      type: 'info',
-      title: 'Mediblix Desktop — Pharmacy Manager Account',
-      message: 'Initial Pharmacy Manager Account Provisioned',
-      detail: [
-        'A secure Pharmacy Manager account has been provisioned on this device:\n',
-        `Email:    ${credentials.email}`,
-        `Password: ${credentials.password}\n`,
-        'Please log in and update your password immediately.',
-        'Business and AI operations will remain locked until your password is changed.'
-      ].join('\n'),
-      buttons: ['I Have Copied These Credentials']
-    });
-
-    // Mark handled to prevent any replay
-    firstRunNoticeHandled = true;
-
-    // Archive legacy plaintext file if one was used
-    if (credPath && credPath.endsWith('.txt')) {
-      const archive = archiveCredentialsFile(credPath);
-      if (archive.archived) {
-        console.log('[Electron] Legacy first-run credentials archived:', archive.path);
-      }
-    }
-  } catch (err) {
-    console.error('[Electron] Credential notification error:', err.message);
-  }
-}
-
 // ─── App lifecycle ──────────────────────────────────────────────────────────
 app.whenReady().then(async () => {
   createAppMenu();
@@ -499,7 +414,9 @@ app.whenReady().then(async () => {
       MEDIBLIX_AI_CONTROL_URL: control.url,
       MEDIBLIX_AI_CONTROL_TOKEN: control.token,
       MEDIBLIX_MODEL_DIR: localAI.modelDir,
-      MEDIBLIX_MODEL_CATALOG: path.join(__dirname, 'ai-model-catalog.json'),
+      MEDIBLIX_MODEL_CATALOG: app.isPackaged
+        ? path.join(process.resourcesPath, 'electron', 'ai-model-catalog.json')
+        : path.join(__dirname, 'ai-model-catalog.json'),
       MEDIBLIX_AI_TIER: activeTier.id || '',
       MEDIBLIX_AI_HARDWARE: JSON.stringify(hardware),
     });
@@ -513,8 +430,6 @@ app.whenReady().then(async () => {
         );
       })
       .catch((error) => console.warn('[Electron] Local AI status error:', error.message));
-
-    await notifyFirstRunCredentials();
 
     // Register 2:00 AM nightly sync task in Windows Task Scheduler
     try {
@@ -536,8 +451,10 @@ app.whenReady().then(async () => {
   } catch (err) {
     console.error('[Electron] Fatal startup error:', err);
     try {
-      await stopBackend(SHUTDOWN_TIMEOUT_MS);
-    } catch {}
+      await stopBackend(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+    } catch (stopErr) {
+      console.warn('[Electron] Backend cleanup failed during startup error:', stopErr.message || stopErr);
+    }
     dialog.showErrorBox(
       'Mediblix Startup Failed',
       `${err.message || err}\n\nThe application will now close.`
@@ -627,10 +544,15 @@ app.on('web-contents-created', (event, contents) => {
     return { action: 'deny' };
   });
 
-  // Prevent navigation to external sites in production
+  // Prevent navigation to external sites or untrusted protocols
   contents.on('will-navigate', (event, navigationUrl) => {
-    const parsedUrl = new URL(navigationUrl);
-    if (!IS_DEV && parsedUrl.origin !== 'file://') {
+    const verdict = isTrustedNavigationUrl(navigationUrl, {
+      isDev: IS_DEV,
+      allowedDevOrigins: [FRONTEND_DEV_URL, ADMIN_DEV_URL],
+      distDir: FRONTEND_DIST,
+    });
+    if (!verdict.allowed) {
+      console.warn(`[Security] Blocked in-app navigation (${verdict.reason || 'untrusted URL'}).`);
       event.preventDefault();
     }
   });

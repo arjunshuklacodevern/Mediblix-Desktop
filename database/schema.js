@@ -20,7 +20,7 @@
  *  - Dedicated schema_migrations table for safe incremental migrations.
  */
 
-const CURRENT_SCHEMA_VERSION = 4;
+const CURRENT_SCHEMA_VERSION = 5;
 
 const MIGRATIONS = [
   {
@@ -375,6 +375,37 @@ const MIGRATIONS = [
       INSERT OR IGNORE INTO app_metadata (key, value)
       SELECT 'provisioning_status', 'completed'
       WHERE EXISTS (SELECT 1 FROM users WHERE role IN ('org_admin', 'superadmin') OR is_admin = 1);
+    `
+  },
+  {
+    version: 5,
+    name: "005_invoice_gst_persistence",
+    up: `
+      -- Strictly additive, nullable GST persistence columns (zero backfill for legacy rows)
+      ALTER TABLE products ADD COLUMN gst_percent REAL;
+
+      ALTER TABLE sales ADD COLUMN subtotal_amount REAL;
+      ALTER TABLE sales ADD COLUMN discount_amount REAL;
+      ALTER TABLE sales ADD COLUMN gst_amount REAL;
+      ALTER TABLE sales ADD COLUMN cgst_amount REAL;
+      ALTER TABLE sales ADD COLUMN sgst_amount REAL;
+      ALTER TABLE sales ADD COLUMN igst_amount REAL;
+      ALTER TABLE sales ADD COLUMN extra_charges REAL;
+      ALTER TABLE sales ADD COLUMN rate_includes_gst INTEGER;
+      ALTER TABLE sales ADD COLUMN tax_type TEXT;
+      ALTER TABLE sales ADD COLUMN tax_available INTEGER;
+
+      ALTER TABLE sale_items ADD COLUMN gst_percent REAL;
+      ALTER TABLE sale_items ADD COLUMN taxable_amount REAL;
+      ALTER TABLE sale_items ADD COLUMN gst_amount REAL;
+      ALTER TABLE sale_items ADD COLUMN cgst_amount REAL;
+      ALTER TABLE sale_items ADD COLUMN sgst_amount REAL;
+      ALTER TABLE sale_items ADD COLUMN igst_amount REAL;
+      ALTER TABLE sale_items ADD COLUMN line_total REAL;
+      ALTER TABLE sale_items ADD COLUMN rate_includes_gst INTEGER;
+
+      ALTER TABLE sale_returns ADD COLUMN refund_gst_amount REAL;
+      ALTER TABLE sale_returns ADD COLUMN refund_taxable_amount REAL;
     `
   }
 ];

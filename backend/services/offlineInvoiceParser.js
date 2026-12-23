@@ -583,6 +583,7 @@ export async function parseInvoiceOffline(inputs, { ocrRunner = extractTextWithW
   }
 
   const textChunks = [];
+  const pdfFallbackTextChunks = [];
   const imageInputs = [];
   let usedOcr = false;
 
@@ -592,6 +593,9 @@ export async function parseInvoiceOffline(inputs, { ocrRunner = extractTextWithW
       if (pdf.hasUsableText) {
         textChunks.push(pdf.text);
       } else {
+        if (pdf.text && pdf.text.trim()) {
+          pdfFallbackTextChunks.push(pdf.text.trim());
+        }
         const remainingPages = Math.max(1, MAX_OCR_PAGES - imageInputs.length);
         const pages = await documentProcessor.renderPdfPages(input.buffer, { maxPages: remainingPages });
         for (const page of pages) {
@@ -608,9 +612,22 @@ export async function parseInvoiceOffline(inputs, { ocrRunner = extractTextWithW
 
   if (imageInputs.length > 0) {
     usedOcr = true;
-    const ocrLines = await ocrRunner(imageInputs.slice(0, MAX_OCR_PAGES));
-    if (ocrLines.length > 0) {
-      textChunks.push(ocrLines.join("\n"));
+    try {
+      const ocrLines = await ocrRunner(imageInputs.slice(0, MAX_OCR_PAGES));
+      if (ocrLines.length > 0) {
+        textChunks.push(ocrLines.join("\n"));
+      }
+    } catch (error) {
+      if (
+        error instanceof AIError &&
+        error.code === AI_ERROR.LOCAL_UNAVAILABLE.code &&
+        pdfFallbackTextChunks.length > 0
+      ) {
+        usedOcr = false;
+        textChunks.push(...pdfFallbackTextChunks);
+      } else {
+        throw error;
+      }
     }
   }
 

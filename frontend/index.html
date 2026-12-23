@@ -4,19 +4,12 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="./Mediblix-logo.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://localhost:5001 http://127.0.0.1:5001; object-src 'none'; base-uri 'self'; form-action 'self'"
+    />
     <title>Mediblix — Pharmacy Management System</title>
-    <script>
-      (function() {
-        try {
-          var t = localStorage.getItem('mediblix_theme_preference');
-          if (t === 'dark') {
-            document.documentElement.classList.add('dark');
-          } else {
-            document.documentElement.classList.remove('dark');
-          }
-        } catch (_) {}
-      })();
-    </script>
+    <script src="./theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

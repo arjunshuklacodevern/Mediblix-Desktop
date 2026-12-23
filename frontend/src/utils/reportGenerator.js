@@ -1,6 +1,12 @@
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import * as XLSX from "xlsx";
+import {
+  calculateInvoiceTax,
+  summarizeInvoiceTaxes,
+  getLocalDateKey,
+  round2,
+} from "./gstReporting";
 
 /**
  * Utility to process and generate styled PDF, Excel, or CSV reports.
@@ -25,14 +31,11 @@ const filterByDateRange = (data, dateField, dateFrom, dateTo) => {
   if (!dateFrom && !dateTo) return data;
   return data.filter((item) => {
     const rawDate = item[dateField] || item.createdAt || item.date;
-    if (!rawDate) return true;
-    const itemDate = new Date(rawDate);
-    if (dateFrom && itemDate < new Date(dateFrom)) return false;
-    if (dateTo) {
-      const endDate = new Date(dateTo);
-      endDate.setHours(23, 59, 59, 999);
-      if (itemDate > endDate) return false;
-    }
+    if (!rawDate) return false;
+    const itemKey = getLocalDateKey(rawDate);
+    if (!itemKey) return false;
+    if (dateFrom && itemKey < dateFrom) return false;
+    if (dateTo && itemKey > dateTo) return false;
     return true;
   });
 };
@@ -310,54 +313,52 @@ export const prepareReportData = ({
         { header: "Invoice #", key: "invoiceNumber" },
         { header: "Date", key: "date" },
         { header: "Customer", key: "customer" },
+        { header: "Tax Type", key: "taxType" },
         options.priceDetails && { header: "Taxable Value", key: "taxableValue" },
-        options.hsnDetails && { header: "CGST (6%)", key: "cgst" },
-        options.hsnDetails && { header: "SGST (6%)", key: "sgst" },
-        options.hsnDetails && { header: "Total GST (12%)", key: "totalTax" },
+        options.hsnDetails && { header: "CGST", key: "cgst" },
+        options.hsnDetails && { header: "SGST", key: "sgst" },
+        options.hsnDetails && { header: "IGST", key: "igst" },
+        options.hsnDetails && { header: "Total GST", key: "totalTax" },
+        options.priceDetails && { header: "Refund", key: "refund" },
+        options.hsnDetails && { header: "Net GST", key: "netGst" },
         options.priceDetails && { header: "Grand Total", key: "grandTotal" },
       ].filter(Boolean);
 
       const filteredSales = filterByDateRange(sales, "createdAt", dateFrom, dateTo);
-
-      let totalTaxable = 0;
-      let totalGstAmt = 0;
-      let grandTotalSum = 0;
+      const summary = summarizeInvoiceTaxes(filteredSales);
 
       rows = filteredSales.map((s) => {
-        const total = s.totalAmount || 0;
-        const taxable = total / 1.12;
-        const gst = total - taxable;
-        const halfGst = gst / 2;
-
-        totalTaxable += taxable;
-        totalGstAmt += gst;
-        grandTotalSum += total;
-
+        const tax = calculateInvoiceTax(s);
         const customerName = s.customer ? (typeof s.customer === "object" ? s.customer.name : "Customer") : "Walk-in Customer";
 
         const row = {
           invoiceNumber: s.invoiceNumber || `INV-${s._id?.substring(0, 6)}`,
           date: formatDate(s.createdAt),
           customer: customerName,
+          taxType: tax.available ? (tax.taxType === "IGST" ? "IGST" : "CGST/SGST") : "Unavailable",
         };
 
         if (options.priceDetails) {
-          row.taxableValue = formatCurrency(taxable);
-          row.grandTotal = formatCurrency(total);
+          row.taxableValue = tax.available ? formatCurrency(tax.taxableValue) : "Unavailable";
+          row.refund = formatCurrency(tax.refundAmount);
+          row.grandTotal = formatCurrency(tax.grandTotal);
         }
         if (options.hsnDetails) {
-          row.cgst = formatCurrency(halfGst);
-          row.sgst = formatCurrency(halfGst);
-          row.totalTax = formatCurrency(gst);
+          row.cgst = tax.available ? formatCurrency(tax.cgst) : "Unavailable";
+          row.sgst = tax.available ? formatCurrency(tax.sgst) : "Unavailable";
+          row.igst = tax.available ? formatCurrency(tax.igst) : "Unavailable";
+          row.totalTax = tax.available ? formatCurrency(tax.totalGst) : "Unavailable";
+          row.netGst = tax.available ? formatCurrency(tax.netGst) : "Unavailable";
         }
 
         return row;
       });
 
       summaryMetrics = [
-        options.priceDetails && { label: "Total Taxable Sales", value: formatCurrency(totalTaxable) },
-        options.hsnDetails && { label: "Total GST Collected", value: formatCurrency(totalGstAmt) },
-        options.priceDetails && { label: "Gross Invoice Value", value: formatCurrency(grandTotalSum) },
+        options.priceDetails && { label: "Recorded Taxable Sales", value: formatCurrency(summary.taxableTotal) },
+        options.hsnDetails && { label: "Recorded GST (After Returns)", value: formatCurrency(summary.netGst) },
+        options.priceDetails && { label: "Gross Invoice Value", value: formatCurrency(summary.grandTotal) },
+        summary.unknownTaxInvoices > 0 && { label: "Unavailable Tax Invoices", value: String(summary.unknownTaxInvoices) },
       ].filter(Boolean);
       break;
     }
@@ -416,29 +417,51 @@ export const prepareReportData = ({
         { header: "Returned Product", key: "product" },
         { header: "Returned Qty", key: "returnedQty" },
         options.priceDetails && { header: "Refund Value", key: "refundValue" },
+        options.hsnDetails && { header: "Refund GST", key: "refundGst" },
         { header: "Status", key: "status" },
       ].filter(Boolean);
 
+      const filteredSales = filterByDateRange(sales, "createdAt", dateFrom, dateTo);
       let totalReturnedQty = 0;
       let totalRefundAmt = 0;
+      let totalRefundGst = 0;
+      let hasRefundGst = false;
 
-      sales.forEach((s) => {
+      filteredSales.forEach((s) => {
         (s.items || []).forEach((item) => {
           if (item.returnedQuantity && item.returnedQuantity > 0) {
-            const refund = (item.price || 0) * item.returnedQuantity;
-            totalReturnedQty += item.returnedQuantity;
-            totalRefundAmt += refund;
+            const qty = Number(item.quantity) || 0;
+            const retQty = Number(item.returnedQuantity) || 0;
+            const discount = Number(item.discount) || 0;
+            const refund =
+              item.lineTotal !== null && item.lineTotal !== undefined && qty > 0
+                ? round2((Number(item.lineTotal) * retQty) / qty)
+                : round2((Number(item.price) || 0) * retQty * (1 - discount / 100));
+            const itemRefundGst =
+              item.gstAmount !== null && item.gstAmount !== undefined && qty > 0
+                ? round2((Number(item.gstAmount) * retQty) / qty)
+                : null;
+
+            totalReturnedQty += retQty;
+            totalRefundAmt = round2(totalRefundAmt + refund);
+            if (itemRefundGst !== null) {
+              hasRefundGst = true;
+              totalRefundGst = round2(totalRefundGst + itemRefundGst);
+            }
 
             const row = {
               invoiceNumber: s.invoiceNumber || `INV-${s._id?.substring(0, 6)}`,
               date: formatDate(s.createdAt),
               product: item.product?.name || "Product Item",
-              returnedQty: `${item.returnedQuantity} Tablets`,
+              returnedQty: `${retQty} Tablets`,
               status: "Restocked / Refunded",
             };
 
             if (options.priceDetails) {
               row.refundValue = formatCurrency(refund);
+            }
+            if (options.hsnDetails) {
+              row.refundGst = itemRefundGst !== null ? formatCurrency(itemRefundGst) : "Unavailable";
             }
 
             rows.push(row);
@@ -450,6 +473,7 @@ export const prepareReportData = ({
         { label: "Total Refund Claims", value: rows.length },
         { label: "Total Returned Units", value: `${totalReturnedQty} Units` },
         options.priceDetails && { label: "Total Refunded Value", value: formatCurrency(totalRefundAmt) },
+        options.hsnDetails && { label: "Recorded Refund GST", value: hasRefundGst ? formatCurrency(totalRefundGst) : "Unavailable" },
       ].filter(Boolean);
       break;
     }
@@ -465,11 +489,12 @@ export const prepareReportData = ({
         options.priceDetails && { header: "Average Basket", key: "avgBasket" },
       ].filter(Boolean);
 
+      const filteredSales = filterByDateRange(sales, "createdAt", dateFrom, dateTo);
       let totalCustomersCount = customers.length;
       let totalLifetimeSpend = 0;
 
       rows = customers.map((c) => {
-        const custSales = sales.filter((s) => (s.customer?._id || s.customer) === c._id);
+        const custSales = filteredSales.filter((s) => (s.customer?._id || s.customer) === c._id);
         const spend = custSales.reduce((acc, curr) => acc + (curr.totalAmount || 0), 0);
         totalLifetimeSpend += spend;
         const avg = custSales.length ? spend / custSales.length : 0;
@@ -512,9 +537,10 @@ export const prepareReportData = ({
         options.includeExpiry && { header: "Expected Delivery", key: "expectedDelivery" },
       ].filter(Boolean);
 
+      const filteredPOs = filterByDateRange(purchaseOrders, "createdAt", dateFrom, dateTo);
       let totalPoCost = 0;
 
-      rows = purchaseOrders.map((po) => {
+      rows = filteredPOs.map((po) => {
         const cost = po.totalAmount || po.totalCost || 0;
         totalPoCost += cost;
         const itemCount = po.items ? po.items.length : 0;
@@ -538,7 +564,7 @@ export const prepareReportData = ({
       });
 
       summaryMetrics = [
-        { label: "Total Purchase Orders", value: purchaseOrders.length },
+        { label: "Total Purchase Orders", value: filteredPOs.length },
         options.priceDetails && { label: "Total Order Expenses", value: formatCurrency(totalPoCost) },
       ].filter(Boolean);
       break;
@@ -602,7 +628,7 @@ export const downloadPDFReport = ({ title, columns, rows, summaryMetrics, dateFr
         doc.setFontSize(11);
         doc.setFont("helvetica", "bold");
         doc.setTextColor(22, 101, 52);
-        doc.text(String(metric.value), xPos + 6, startY + 13);
+        doc.text(String(metric.value).replace(/₹/g, "Rs. "), xPos + 6, startY + 13);
       }
     });
     startY += cardHeight + 8;
@@ -610,7 +636,7 @@ export const downloadPDFReport = ({ title, columns, rows, summaryMetrics, dateFr
 
   // Render Table
   const tableHeaders = [columns.map((c) => c.header)];
-  const tableRows = rows.map((r) => columns.map((c) => r[c.key] || ""));
+  const tableRows = rows.map((r) => columns.map((c) => String(r[c.key] ?? "").replace(/₹/g, "Rs. ")));
 
   autoTable(doc, {
     head: tableHeaders,

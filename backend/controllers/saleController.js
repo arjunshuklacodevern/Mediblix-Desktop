@@ -5,7 +5,7 @@ import { getTenantContext } from "../utils/tenantHelper.js";
 const { saleRepository, organizationRepository } = repositories;
 
 const createSale = async (req, res) => {
-  const { customerId, customer, items, paymentMethod, invoiceNumber } = req.body;
+  const { customerId, customer, items, paymentMethod, invoiceNumber, rateIncludesGst, taxType, extraCharges } = req.body;
   const targetCustomerId = customerId || customer;
 
   try {
@@ -21,6 +21,9 @@ const createSale = async (req, res) => {
       items,
       paymentMethod,
       invoiceNumber,
+      rateIncludesGst,
+      taxType,
+      extraCharges,
     });
 
     res.status(201).json(sale);
@@ -29,12 +32,29 @@ const createSale = async (req, res) => {
   }
 };
 
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 const getSales = async (req, res) => {
   try {
     const orgId = await getTenantContext(req);
     const query = { organization: orgId };
     if (req.query.customer) {
       query.customer = req.query.customer;
+    }
+    if (req.query.fromDate) {
+      if (!DATE_RE.test(String(req.query.fromDate))) {
+        return res.status(400).json({ message: "Invalid fromDate format. Expected YYYY-MM-DD." });
+      }
+      query.fromDate = String(req.query.fromDate);
+    }
+    if (req.query.toDate) {
+      if (!DATE_RE.test(String(req.query.toDate))) {
+        return res.status(400).json({ message: "Invalid toDate format. Expected YYYY-MM-DD." });
+      }
+      query.toDate = String(req.query.toDate);
+    }
+    if (query.fromDate && query.toDate && query.fromDate > query.toDate) {
+      return res.status(400).json({ message: "fromDate cannot be after toDate." });
     }
     const sales = saleRepository.findAll(query);
     res.json(sales);
@@ -110,7 +130,10 @@ const generateInvoice = async (req, res) => {
       const pkg = item.product ? (item.product.packaging || "10 Tablets / Strip") : "Tablet";
       const itemPrice = item.price || 0;
       const disc = item.discount || 0;
-      const lineTotal = itemPrice * item.quantity * (1 - disc / 100);
+      const lineTotal =
+        item.lineTotal !== null && item.lineTotal !== undefined
+          ? Number(item.lineTotal)
+          : itemPrice * item.quantity * (1 - disc / 100);
 
       doc.font("Helvetica").fontSize(8.5).fillColor("#1f2937")
         .text(String(index + 1), 56, position + 6, { width: 20 })
@@ -125,21 +148,45 @@ const generateInvoice = async (req, res) => {
     });
 
     const summaryY = position + 10;
-    const taxableValue = (sale.totalAmount / 1.18).toFixed(2);
-    const cgst = ((sale.totalAmount - taxableValue) / 2).toFixed(2);
-    const sgst = cgst;
+    let totalBannerY;
 
-    doc.font("Helvetica").fontSize(9).fillColor("#4b5563")
-      .text("Taxable Value", 350, summaryY, { width: 80, align: "right" })
-      .text("CGST @ 9%", 350, summaryY + 14, { width: 80, align: "right" })
-      .text("SGST @ 9%", 350, summaryY + 28, { width: 80, align: "right" });
+    if (sale.taxAvailable === true) {
+      const taxableValue = Number(sale.subtotalAmount || 0).toFixed(2);
+      const isIgst = sale.taxType === "IGST";
 
-    doc.font("Helvetica-Bold").fontSize(9).fillColor("#111827")
-      .text(`Rs. ${taxableValue}`, 440, summaryY, { width: 100, align: "right" })
-      .text(`Rs. ${cgst}`, 440, summaryY + 14, { width: 100, align: "right" })
-      .text(`Rs. ${sgst}`, 440, summaryY + 28, { width: 100, align: "right" });
+      if (isIgst) {
+        const igst = Number(sale.igstAmount || 0).toFixed(2);
+        doc.font("Helvetica").fontSize(9).fillColor("#4b5563")
+          .text("Taxable Value", 350, summaryY, { width: 80, align: "right" })
+          .text("IGST", 350, summaryY + 14, { width: 80, align: "right" });
 
-    const totalBannerY = summaryY + 46;
+        doc.font("Helvetica-Bold").fontSize(9).fillColor("#111827")
+          .text(`Rs. ${taxableValue}`, 440, summaryY, { width: 100, align: "right" })
+          .text(`Rs. ${igst}`, 440, summaryY + 14, { width: 100, align: "right" });
+
+        totalBannerY = summaryY + 34;
+      } else {
+        const cgst = Number(sale.cgstAmount || 0).toFixed(2);
+        const sgst = Number(sale.sgstAmount || 0).toFixed(2);
+        doc.font("Helvetica").fontSize(9).fillColor("#4b5563")
+          .text("Taxable Value", 350, summaryY, { width: 80, align: "right" })
+          .text("CGST", 350, summaryY + 14, { width: 80, align: "right" })
+          .text("SGST", 350, summaryY + 28, { width: 80, align: "right" });
+
+        doc.font("Helvetica-Bold").fontSize(9).fillColor("#111827")
+          .text(`Rs. ${taxableValue}`, 440, summaryY, { width: 100, align: "right" })
+          .text(`Rs. ${cgst}`, 440, summaryY + 14, { width: 100, align: "right" })
+          .text(`Rs. ${sgst}`, 440, summaryY + 28, { width: 100, align: "right" });
+
+        totalBannerY = summaryY + 46;
+      }
+    } else {
+      doc.font("Helvetica").fontSize(9).fillColor("#4b5563")
+        .text("GST Breakdown", 350, summaryY, { width: 80, align: "right" });
+      doc.font("Helvetica-Bold").fontSize(9).fillColor("#6b7280")
+        .text("Unavailable", 440, summaryY, { width: 100, align: "right" });
+      totalBannerY = summaryY + 22;
+    }
     doc.fillColor("#eaf5ed").rect(350, totalBannerY, 195, 28).fill();
 
     doc.fillColor("#166534").font("Helvetica-Bold").fontSize(10.5)
@@ -185,7 +232,7 @@ const processReturn = async (req, res) => {
 };
 
 const modifyInvoice = async (req, res) => {
-  const { paymentMethod, items, reason } = req.body;
+  const { paymentMethod, items, reason, rateIncludesGst, taxType } = req.body;
 
   try {
     const orgId = await getTenantContext(req);
@@ -194,6 +241,8 @@ const modifyInvoice = async (req, res) => {
       paymentMethod,
       items,
       reason,
+      rateIncludesGst,
+      taxType,
       orgId,
     });
 
